@@ -1,5 +1,10 @@
 # Changelog
 
+## ReLimiter Enhanced on 4.1.18
+
+- Added **Limiter Hotkeys** in the ReShade settings panel with configurable shortcuts, editable FPS presets, cycling, FPS steps and optional notifications.
+- Added session-level suspension of ReLimiter's FPS cap using its existing bypass. The selected target remains available for resume.
+
 ## 4.1.18
 
 ### Compatibility

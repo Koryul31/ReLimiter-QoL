@@ -11,6 +11,7 @@ ReLimiter is a frame limiter and pacing tool for NVIDIA G-Sync/VRR displays. It 
 1. [Installation](#installation)
 2. [Getting Started](#getting-started)
 3. [FPS Limiter](#fps-limiter)
+   - [Limiter Hotkeys](#limiter-hotkeys)
 4. [Background FPS Cap](#background-fps-cap)
 5. [FG-Off FPS Cap](#fg-off-fps-cap)
 6. [VSync Override](#vsync-override)
@@ -82,13 +83,28 @@ Use the FPS limiter to keep your frame rate within your monitor's VRR range or t
 | **VRR Cap** | The default. Keeps the cap just below the display's refresh rate and follows the display if it changes. For example, a 165 Hz display uses 157 FPS. On a display without variable refresh the cap is the refresh rate. |
 | **Custom** | Lets you choose a target from 30–360 FPS using the slider, with quick-set buttons for 30, 60, 120 and 240 FPS. Moving the slider while **VRR Cap** is selected switches to **Custom**. |
 
-There is no setting without a cap. An INI from an earlier version with the cap **Off** (`target_fps=0`) now runs **VRR Cap**.
+The **FPS Limiter Enabled** checkbox in **Limiter Hotkeys** suspends or restores the cap for the current session. An INI with `target_fps=0` selects **VRR Cap**.
 
 Choose a target your game can sustain in the scenes you play. Avoid running several frame limiters at once unless you have a specific reason to do so.
 
 With supported static frame generation enabled, the target accounts for the detected multiplier. For example, 160 FPS with 4× generation corresponds to a render target of approximately 40 FPS.
 
 In a 32-bit game on a VRR display, a target below the display's VRR range is paced with low framerate compensation: the driver repeats frames, and ReLimiter paces each displayed frame a whole number of refreshes apart. The 64-bit pacer does not round the target to whole refreshes; the developer-only `driver_limiter` test mode applies the same rounding to the driver's cap.
+
+### Limiter Hotkeys
+
+Open **Limiter Hotkeys** in ReLimiter's settings panel. Choose **Bind** beside an action, then press a function key, a number pad key, or another key with optional Ctrl, Shift and Alt. Use **Escape** to cancel and **Clear** to remove a binding. All new bindings start unassigned. The panel flags duplicates with ReLimiter's other bindings and skips duplicates loaded from the INI.
+
+- **Toggle**, **Enable** and **Disable FPS Limiter** control ReLimiter's cap. Disable also suspends Background FPS and FG-Off Cap. Enable restores the selected mode and target. The game and driver keep their own settings. ReLimiter starts enabled when the game is relaunched.
+- **Enable VRR Cap**, **Increase FPS**, **Decrease FPS** and preset actions select a target and enable the limiter. Custom values accept whole numbers from 30 to 1000 FPS. A step from VRR uses the resolved cap or 60 FPS if the display's cap is unavailable.
+- **FPS Presets** starts with 14 entries. Add, rename, edit, move or remove entries using the controls under each preset, or restore the defaults. Assign a shortcut to any preset or use **Apply** in the panel.
+- **Next** and **Previous** wrap around the included presets in list order. Excluded presets still respond to their own shortcuts and can serve as a starting position after direct selection. With no included presets the cycle has no effect. With one included preset both directions select it. From VRR or an unmatched custom value, Next starts at the first included preset and Previous at the last. For equal FPS values, an applied preset keeps its own position, while a manually selected value starts at the first included match.
+
+Bindings respond to fresh presses while the game has focus, including with the overlay closed. ReLimiter pauses its new bindings while editing in its settings panel or capturing a shortcut. With Dynamic MFG controlling the target through the driver profile, ReLimiter leaves the target controls inactive.
+
+Enable **Show Limiter Notifications** for a brief message on limit changes. The default duration is 1500 ms. It can appear with the OSD hidden when ReShade has one active runtime.
+
+ReLimiter saves these settings in `[LimiterHotkeys]` in each game's `relimiter.ini`. The **Shared Presets** option continues to control OSD layouts and their existing shared settings.
 
 ---
 
