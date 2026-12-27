@@ -101,7 +101,11 @@ DWORD WINAPI Read(LPCSTR section, LPCSTR key, LPCSTR fallback,
     ++reads;
     const auto found = disk.find({ path, section, key });
     const char* value = found == disk.end() ? fallback : found->second.c_str();
-    const int length = snprintf(out, size, "%s", value ? value : "");
+    const size_t value_size = value ? strlen(value) : 0;
+    const bool quoted = value_size >= 2 && (value[0] == '"' || value[0] == '\'') &&
+        value[value_size - 1] == value[0];
+    const int length = quoted ? snprintf(out, size, "%.*s", static_cast<int>(value_size - 2), value + 1)
+                              : snprintf(out, size, "%s", value ? value : "");
     return static_cast<DWORD>(length < static_cast<int>(size) ? length : size - 1);
 }
 UINT WINAPI ReadInt(LPCSTR section, LPCSTR key, INT fallback, LPCSTR path) {
@@ -2605,6 +2609,83 @@ void TestIniWritesExactlyTheKeysThatExist() {
 // the shared file's [Presets] section: they are loaded from it over the local INI's copy, never written to the local
 // INI, and changes go to the shared file; with the presets local the keys are in the local INI and the shared file is
 // not touched.
+void TestLimiterHotkeysRoundTripAndSuspend() {
+    using namespace limiter_hotkeys;
+    Reset(false, false, {{"target_fps", "75"}, {"shared_presets", "true"}});
+    CHECK(g_config.limiter_enabled && Config_LimiterSuspendGeneration() == 0);
+    CHECK(g_config.limiter_hotkeys.preset_count == kDefaultPresetCount);
+    CHECK(BindingAt(g_config.limiter_hotkeys, 0) == 0);
+    CHECK(SectionFields(local_path, "LimiterHotkeys").empty());
+    Config_SetLimiterEnabled(false);
+    CHECK(!g_config.limiter_enabled && Config_LimiterSuspendGeneration() == 1);
+    CHECK(PacingPipeline_GetConfig().test_mode == PacingTestMode::ReflexOnly);
+    CHECK(g_config.target_fps == 75 && g_user_target_fps.load() == 75);
+    Config_SetLimiterEnabled(true);
+    CHECK(Config_LimiterSuspendGeneration() == 2);
+    CHECK(PacingPipeline_GetConfig().test_mode == PacingTestMode::Off);
+    Config_SetExternalPacing(true);
+    Config_SetLimiterEnabled(false);
+    Config_SetLimiterEnabled(true);
+    CHECK(PacingPipeline_GetConfig().test_mode == PacingTestMode::ReflexOnly);
+    Config_SetExternalPacing(false);
+    CHECK(PacingPipeline_GetConfig().test_mode == PacingTestMode::Off);
+
+    auto& settings = g_config.limiter_hotkeys;
+    settings.bindings[0] = 0x17bu;
+    settings.preset_count = 2;
+    settings.presets[0] = {" \"Photography\" ", 1000, 0x77u, false};
+    settings.presets[1] = {"Low power", 30, 0x78u, true};
+    settings.step = 15;
+    settings.notifications = true;
+    settings.notification_ms = 2500;
+    RequestSaveConfig();
+    Config_SetLimiterEnabled(false);
+    Config_SetTargetFps(0);
+    RequestSaveConfig();
+    ReleaseStart();
+    CHECK(OwnerShutdown());
+    CHECK(Value(local_path, "LimiterHotkeys", "preset_1_fps") == "1000");
+    CHECK(Value(local_path, "LimiterHotkeys", "preset_2_fps") == "30");
+    CHECK(SectionFields(shared_path, "LimiterHotkeys").empty());
+
+    Relaunch();
+    CHECK(g_config.limiter_enabled && Config_LimiterSuspendGeneration() == 0);
+    CHECK(g_config.target_fps == 0);
+    CHECK(settings.bindings[0] == 0x17bu && settings.preset_count == 2);
+    CHECK(std::string(settings.presets[0].name) == " \"Photography\" " && settings.presets[0].fps == 1000);
+    CHECK(settings.presets[0].binding == 0x77u && !settings.presets[0].cycle);
+    CHECK(settings.presets[1].fps == 30 && settings.presets[1].cycle);
+    CHECK(settings.step == 15 && settings.notifications && settings.notification_ms == 2500);
+    settings.preset_count = 0;
+    RequestSaveConfig();
+    ReleaseStart();
+    CHECK(OwnerShutdown());
+    Relaunch();
+    CHECK(settings.preset_count == 0);
+    ReleaseStart();
+    CHECK(OwnerShutdown());
+}
+
+void TestInvalidLimiterHotkeyConfig() {
+    extra_seed = {
+        {local_path, "LimiterHotkeys", "preset_count", "3"},
+        {local_path, "LimiterHotkeys", "preset_1_fps", "30Hz"},
+        {local_path, "LimiterHotkeys", "preset_2_fps", "1001"},
+        {local_path, "LimiterHotkeys", "preset_3_fps", "120"},
+        {local_path, "LimiterHotkeys", "preset_3_binding", "-1"},
+        {local_path, "LimiterHotkeys", "enable_limiter", "27"},
+        {local_path, "LimiterHotkeys", "step", "50000"},
+        {local_path, "LimiterHotkeys", "notification_ms", "1"},
+    };
+    Reset();
+    const auto& settings = g_config.limiter_hotkeys;
+    CHECK(settings.preset_count == 1 && settings.presets[0].fps == 120 && settings.presets[0].binding == 0);
+    CHECK(settings.bindings[1] == 0 && settings.step == limiter_hotkeys::kMaxStep);
+    CHECK(settings.notification_ms == limiter_hotkeys::kMinNotificationMs);
+    ReleaseStart();
+    CHECK(OwnerShutdown());
+}
+
 void TestSharedPresetsKeepTheKeybindsInTheSharedFile() {
     const Fields seeded_shared{{"prev_key", "F1"}, {"next_key", "F2"}, {"position_cycle_key", "F4"},
         {"blackout_key", "F3"}, {"oled_care_key", "F6"}, {"oled_care_all_monitors", "false"},
@@ -3297,6 +3378,8 @@ int main() {
     TestRetiredKeysIgnoredAndDropped();
     TestIniWritesExactlyTheKeysThatExist();
     TestSharedPresetsKeepTheKeybindsInTheSharedFile();
+    TestLimiterHotkeysRoundTripAndSuspend();
+    TestInvalidLimiterHotkeyConfig();
     TestSharedDefaultPresetAppliesAtLaunch();
     TestStartupKeepsLogLevelAndDisablesCsv();
     TestEachRemovedKeyAloneIsDroppedAndNeverSaved();

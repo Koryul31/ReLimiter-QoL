@@ -1,5 +1,7 @@
 #pragma once
 
+#include "limiter_hotkeys.h"
+
 #include <cstdint>
 
 // Hotkeys are sampled off every game thread. One poller (the blackout service thread's loop,
@@ -17,8 +19,13 @@ enum class HotkeySlot : uint8_t {
     Blackout,
     PositionCycle,
     OledCare,
-    Count
+    LimiterFirst,
+    Count = static_cast<int>(LimiterFirst) + limiter_hotkeys::kBindingCount
 };
+
+constexpr HotkeySlot Hotkeys_LimiterSlot(int index) noexcept {
+    return static_cast<HotkeySlot>(static_cast<int>(HotkeySlot::LimiterFirst) + index);
+}
 
 // ── Config owner ──
 
@@ -39,6 +46,13 @@ void Hotkeys_SetSuppressed(bool suppressed) noexcept;
 // rejected: it was sampled under the old suppression state.
 bool Hotkeys_Take(HotkeySlot slot) noexcept;
 
+// The limiter lane also suppresses on text input and actual loss of game focus.
+void Hotkeys_SetLimiterTyping(bool typing) noexcept;
+bool Hotkeys_GameFocused() noexcept;
+bool Hotkeys_HasLimiterPending() noexcept;
+// Drain in polling order. A false focus sample drops all older edges and rearms.
+int Hotkeys_TakeLimiter(bool focused) noexcept;
+
 // One cheap check before taking the config owner lock. BeginDrain clears the
 // notification before consuming slots: an edge arriving later re-notifies.
 bool Hotkeys_HasPending() noexcept;
@@ -50,7 +64,8 @@ void Hotkeys_BeginDrain() noexcept;
 void Hotkeys_Poll() noexcept;
 // The same with the key reader of the caller (tests).
 using HotkeyKeyReader = bool (*)(int vk) noexcept;
-void Hotkeys_PollWith(HotkeyKeyReader read_key) noexcept;
+using HotkeyFocusReader = bool (*)() noexcept;
+void Hotkeys_PollWith(HotkeyKeyReader read_key, HotkeyFocusReader read_focus = Hotkeys_GameFocused) noexcept;
 
 // ── Who polls ──
 

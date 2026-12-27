@@ -124,6 +124,7 @@ set(ADDON_SOURCES
     src/vk_enforce.cpp
     src/blackout.cpp
     src/hotkey_edge.h
+    src/limiter_hotkeys.h
     src/hotkey_poller.h
     src/hotkey_poller.cpp
     src/focus_lock.cpp

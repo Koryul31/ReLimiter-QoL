@@ -14,6 +14,10 @@
 #include <random>
 #include <thread>
 
+// The production poller reads actual foreground via Focus Lock. These tests
+// supply explicit samples and do not install hooks or query a live game window.
+HWND FocusLock_RealGetForegroundWindow() { return nullptr; }
+
 namespace {
 
 using hotkey_edge::Binding;
@@ -522,6 +526,76 @@ void TestFallbackSelection() {
     Hotkeys_SetServiceThreadPolling(false);
 }
 
+void TestLimiterFocusAndOrderedEdges() {
+    Reset();
+    Hotkeys_TakeLimiter(false);
+    const auto focused = []() noexcept { return true; };
+    const auto background = []() noexcept { return false; };
+    const auto poll = [focused] { Hotkeys_PollWith(&FakeKey, focused); };
+    const auto press = [poll](int vk) {
+        Hold(vk, true);
+        poll();
+        Hold(vk, false);
+        poll();
+    };
+    Hotkeys_SetBinding(Hotkeys_LimiterSlot(0), Bind(kK, true));
+    Hotkeys_SetBinding(Hotkeys_LimiterSlot(1), Bind(kL));
+    poll();
+    poll();
+    Hold(VK_RCONTROL, true);
+    Hold(kK, true);
+    poll();
+    for (int i = 0; i < 4; ++i) poll();
+    Hold(VK_RCONTROL, false);
+    poll();
+    Hold(VK_RCONTROL, true);
+    poll();  // Changing modifiers while K is held must not repeat.
+    CHECK(Hotkeys_TakeLimiter(true) == 0);
+    CHECK(Hotkeys_TakeLimiter(true) == -1);
+    Hold(kK, false);
+    Hold(VK_RCONTROL, false);
+    poll();
+
+    press(kL);
+    Hotkeys_PollWith(&FakeKey, background);
+    CHECK(Hotkeys_TakeLimiter(true) == -1);  // A prior foreground edge is stale.
+    Hold(kL, true);
+    poll();
+    poll();
+    CHECK(Hotkeys_TakeLimiter(true) == -1);
+    Hold(kL, false);
+    poll();
+    press(kL);
+    CHECK(Hotkeys_TakeLimiter(false) == -1); // Focus lost after sample, before drain.
+    poll();
+    poll();
+
+    press(kL);
+    Hold(VK_RCONTROL, true);
+    press(kK);
+    Hold(VK_RCONTROL, false);
+    press(kL);
+    CHECK(Hotkeys_HasLimiterPending());
+    CHECK(Hotkeys_TakeLimiter(true) == 1);
+    CHECK(Hotkeys_TakeLimiter(true) == 0);
+    CHECK(Hotkeys_TakeLimiter(true) == 1);
+    CHECK(!Hotkeys_HasLimiterPending());
+
+    press(kL);
+    Hotkeys_SetLimiterTyping(true);
+    Hotkeys_SetLimiterTyping(false);  // Shorter than the polling period.
+    CHECK(Hotkeys_TakeLimiter(true) == -1);
+    Hold(kL, true);
+    poll();
+    poll();
+    CHECK(Hotkeys_TakeLimiter(true) == -1);
+    Hold(kL, false);
+    poll();
+    press(kL);
+    CHECK(Hotkeys_TakeLimiter(true) == 1);
+    Reset();
+}
+
 }  // namespace
 
 int main() {
@@ -535,6 +609,7 @@ int main() {
     TestPollerThreads();
     TestPollInFlightAcrossCapture();
     TestFallbackSelection();
+    TestLimiterFocusAndOrderedEdges();
     std::puts("hotkey_edge: ok");
     return 0;
 }

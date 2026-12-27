@@ -8,7 +8,7 @@
 
 #define VER_STR RELIMITER_VERSION_STRING_RC
 #define VER_PRODUCT "ReLimiter"
-#define VER_DESCRIPTION "G-Sync/VRR Frame Pacing Addon for ReShade"
+#define VER_DESCRIPTION "G-Sync/VRR Frame Pacing Addon for ReShade with Enhanced Hotkeys"
 #define VER_COPYRIGHT "RankFTW, Lazorr, UltraMatt"
 #ifdef _WIN64
 #define VER_FILENAME "relimiter.addon64"

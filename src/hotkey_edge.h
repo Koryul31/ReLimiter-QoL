@@ -54,7 +54,7 @@ constexpr void Rearm(State* state) noexcept {
 // most once and only when its answer matters.
 template <typename ReadKey, typename ReadModifiers>
 inline bool Step(const Binding& binding, State* state, bool suppressed, ReadKey&& read_key,
-                 ReadModifiers&& read_modifiers) noexcept {
+                 ReadModifiers&& read_modifiers, bool main_key_edge = false) noexcept {
     if (binding.vk == 0) {
         *state = {};
         return false;
@@ -76,7 +76,7 @@ inline bool Step(const Binding& binding, State* state, bool suppressed, ReadKey&
                   binding.shift == modifiers.shift && !modifiers.super;
     }
     const bool triggered = pressed && !state->was_pressed;
-    state->was_pressed = pressed;
+    state->was_pressed = main_key_edge ? key_down : pressed;
     return triggered;
 }
 

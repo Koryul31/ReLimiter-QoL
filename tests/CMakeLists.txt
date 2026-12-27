@@ -1091,6 +1091,7 @@ target_compile_definitions(test_module_presence PRIVATE NOMINMAX WIN32_LEAN_AND_
 add_executable(test_hotkey_edge test_hotkey_edge.cpp
     ${CMAKE_SOURCE_DIR}/src/hotkey_poller.cpp)
 target_compile_definitions(test_hotkey_edge PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+add_executable(test_limiter_hotkeys test_limiter_hotkeys.cpp)
 add_executable(test_flip_model test_flip_model.cpp
     ${CMAKE_SOURCE_DIR}/src/flip_model.cpp)
 target_compile_definitions(test_flip_model PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
@@ -1179,7 +1180,8 @@ foreach(regression_target IN ITEMS test_hook_regressions test_hook_batch test_ho
     test_config_async
     test_scheduler_cadence test_osd_cadence
     test_feedback_device_identity
-    test_oled_care test_blackout_focus test_osd_position test_module_presence test_hotkey_edge test_flip_model
+    test_oled_care test_blackout_focus test_osd_position test_module_presence test_hotkey_edge
+    test_limiter_hotkeys test_flip_model
         test_shutdown_lifecycle test_swapchain_selection_policy test_pacing_sleep)
     set_target_properties(${regression_target} PROPERTIES
         CXX_STANDARD 17 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO)
@@ -1217,6 +1219,7 @@ add_test(NAME blackout_focus COMMAND test_blackout_focus)
 add_test(NAME osd_position COMMAND test_osd_position)
 add_test(NAME module_presence COMMAND test_module_presence)
 add_test(NAME hotkey_edge COMMAND test_hotkey_edge)
+add_test(NAME limiter_hotkeys COMMAND test_limiter_hotkeys)
 add_test(NAME flip_model COMMAND test_flip_model)
 add_test(NAME hook_regressions COMMAND test_hook_regressions)
 add_test(NAME hook_batch COMMAND test_hook_batch)

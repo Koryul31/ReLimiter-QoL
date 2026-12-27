@@ -38,6 +38,7 @@
 #include "blackout.h"
 #include "hotkey_edge.h"
 #include "hotkey_poller.h"
+#include "limiter_hotkeys.h"
 #include "background_tasks.h"
 #include "focus_lock.h"
 #include "logger.h"
@@ -71,6 +72,12 @@ static float s_graph_scale_max = 33.0f;
 static HotkeySlot s_capturing_hotkey = HotkeySlot::Count;
 static bool s_binding_drawn = false;
 static std::atomic<reshade::api::effect_runtime*> s_capture_runtime{nullptr};
+static limiter_hotkeys::LegacyBindings s_legacy_hotkey_bindings{};
+static int s_limiter_preset = -1;
+static std::atomic<uint64_t> s_limiter_notification_until{0};
+static int s_binding_conflict = -1;
+static bool s_limiter_typing_drawn = false;
+static std::atomic<reshade::api::effect_runtime*> s_limiter_typing_runtime{nullptr};
 static bool s_overlay_registered = false;
 static unsigned s_runtime_count = 0;
 static bool s_readout = false;
@@ -97,6 +104,8 @@ static void PublishHotkeyBindings();
 static void UpdateOsdDemand();
 
 static bool DrawKeybind(const char* label, std::string* binding, HotkeySlot slot, bool editable);
+static bool DrawLimiterHotkeys(bool editable, bool dmfg_dynamic_active);
+static void NotifyLimiterChange();
 
 void OSD_CyclePosition() {
     const auto next = osd_position_policy::NextClockwise(g_config.osd_x, g_config.osd_y);
@@ -377,6 +386,10 @@ static void DrawPacingSummaryLine(const PacingPipelineSnapshot& pipeline, bool h
     const bool holding = pipeline.rung != PacingRung::SourceOnly;
     const bool gpu = pipeline.rung == PacingRung::GpuQueueWait || pipeline.rung == PacingRung::FgInputWait;
     const PacingTestMode test_mode = PacingPipeline_TestMode();
+    if (!g_config.limiter_enabled) {
+        ImGui::TextColored(gray, "FPS limiter disabled");
+        return;
+    }
     if (Config_ExternalPacing()) {
         ImGui::TextColored(green, "Streaming: the host's frame limiter holds the cap");
         HelpTip("A game-streaming host (Vibepollo, Apollo...) signals that its own frame limiter is active, so "
@@ -666,10 +679,12 @@ static void DrawSettingsImpl(reshade::api::effect_runtime* runtime, bool editabl
     if (!s_target_active)
         s_target_edit = g_user_target_fps.load(std::memory_order_relaxed);
     // The saved cap: 0 is VRR Cap (automatic: the limiter runs at the display's VRR cap, which the slider then shows),
-    // above 0 a custom cap. There is no state without a cap.
+    // above 0 a custom cap. Both modes retain their value while suspended.
     const auto set_cap = [&config_dirty](int saved) {
-        g_config.target_fps = saved;
-        DisplayState_PublishTargetFps();
+        const bool changed = g_config.target_fps != saved;
+        Config_SetTargetFps(saved);
+        s_limiter_preset = -1;
+        if (changed) NotifyLimiterChange();
         s_target_edit = g_user_target_fps.load(std::memory_order_relaxed);
         config_dirty = true;
     };
@@ -840,6 +855,10 @@ static void DrawSettingsImpl(reshade::api::effect_runtime* runtime, bool editabl
         DrawPacingPreferenceControl(&config_dirty);
 #endif
     if (ImGui::Checkbox("Enable advanced settings", &g_config.advanced_settings)) config_dirty = true;
+
+    ImGui::Separator();
+    if (ImGui::CollapsingHeader("Limiter Hotkeys") && DrawLimiterHotkeys(editable_bindings, dmfg_dynamic_active))
+        config_dirty = true;
 
     // SECTION 2: OSD (collapsible)
     // ════════════════════════════════════════════
@@ -1773,6 +1792,13 @@ static void DrawSettings(reshade::api::effect_runtime* runtime) {
             s_capture_runtime.store(runtime, std::memory_order_release);
             Hotkeys_SetSuppressed(true);
         }
+        auto* typing = s_limiter_typing_runtime.load(std::memory_order_relaxed);
+        if ((!typing || typing == runtime) &&
+            (ImGui::GetIO().WantTextInput || ImGui::IsAnyItemActive())) {
+            s_limiter_typing_drawn = true;
+            Hotkeys_SetLimiterTyping(true);
+            s_limiter_typing_runtime.store(runtime, std::memory_order_release);
+        }
     }
     catch (...) {
         OutputDebugStringA("ReLimiter: settings callback rejected an exception.\n");
@@ -2055,6 +2081,11 @@ static int KeyNameToVK(const std::string& name) {
     if (_stricmp(name.c_str(), "Keypad7") == 0)      return VK_NUMPAD7;
     if (_stricmp(name.c_str(), "Keypad8") == 0)      return VK_NUMPAD8;
     if (_stricmp(name.c_str(), "Keypad9") == 0)      return VK_NUMPAD9;
+    if (_stricmp(name.c_str(), "KeypadDecimal") == 0)  return VK_DECIMAL;
+    if (_stricmp(name.c_str(), "KeypadDivide") == 0)   return VK_DIVIDE;
+    if (_stricmp(name.c_str(), "KeypadMultiply") == 0) return VK_MULTIPLY;
+    if (_stricmp(name.c_str(), "KeypadSubtract") == 0) return VK_SUBTRACT;
+    if (_stricmp(name.c_str(), "KeypadAdd") == 0)      return VK_ADD;
     // Hex fallback
     if (name.size() >= 3 && name[0] == '0' && (name[1] == 'x' || name[1] == 'X')) {
         char* end = nullptr;
@@ -2090,6 +2121,62 @@ static ParsedKeybind ParseKeybind(const std::string& str) {
     return kb;
 }
 
+struct CapturedKey {
+    const char* name = nullptr;
+    uint32_t binding = 0;
+    bool cancel = false;
+    bool super = false;
+};
+
+static CapturedKey DrawKeyCapture(HotkeySlot slot, bool escape_cancels) {
+    Hotkeys_Rearm(slot);
+    s_binding_drawn = true;
+    ImGui::TextColored(ImVec4(1, 1, 0.3f, 1),
+                       escape_cancels ? "Press key (Esc to cancel)..." : "Press key...");
+    ImGui::SameLine();
+    CapturedKey result;
+    result.cancel = ImGui::Button("Cancel") ||
+        (escape_cancels && (ImGui::IsKeyPressed(ImGuiKey_Escape, false) || !Hotkeys_GameFocused()));
+    result.super = ImGui::IsKeyDown(ImGuiMod_Super);
+    if (result.cancel || result.super) return result;
+
+    for (int k = ImGuiKey_NamedKey_BEGIN; k < ImGuiKey_NamedKey_END; ++k) {
+        const auto key = static_cast<ImGuiKey>(k);
+        if (!ImGui::IsKeyPressed(key, false)) continue;
+        const char* name = ImGui::GetKeyName(key);
+        if (!name || !name[0]) continue;
+        const int vk = KeyNameToVK(name);
+        if (!vk) continue;
+        result.name = name;
+        result.binding = hotkey_edge::Pack({
+            vk, ImGui::IsKeyDown(ImGuiMod_Ctrl), ImGui::IsKeyDown(ImGuiMod_Alt),
+            ImGui::IsKeyDown(ImGuiMod_Shift)});
+        break;
+    }
+    return result;
+}
+
+static std::string KeybindText(const char* name, uint32_t binding) {
+    const auto chord = hotkey_edge::Unpack(binding);
+    std::string text;
+    if (chord.ctrl) text += "Ctrl+";
+    if (chord.alt) text += "Alt+";
+    if (chord.shift) text += "Shift+";
+    text += name;
+    return text;
+}
+
+static void BeginKeyCapture(HotkeySlot slot) {
+    s_capturing_hotkey = slot;
+    s_binding_conflict = -1;
+    s_binding_drawn = true;
+    Hotkeys_Rearm(slot);
+}
+
+static void DrawBindingConflict() {
+    ImGui::TextColored(ColWarning(), "This combination is already assigned.");
+}
+
 static bool DrawKeybind(const char* label, std::string* binding, HotkeySlot slot, bool editable) {
     if (!editable) {
         ImGui::Text("%s: %s", label, binding->empty() ? "None" : binding->c_str());
@@ -2100,36 +2187,24 @@ static bool DrawKeybind(const char* label, std::string* binding, HotkeySlot slot
     ImGui::Text("%s:", label);
     ImGui::SameLine();
     if (s_capturing_hotkey == slot) {
-        Hotkeys_Rearm(slot);
-        s_binding_drawn = true;
-        ImGui::TextColored(ImVec4(1, 1, 0.3f, 1), "Press key...");
-        ImGui::SameLine();
-        if (ImGui::Button("Cancel")) {
+        const CapturedKey key = DrawKeyCapture(slot, false);
+        if (key.cancel) {
             s_capturing_hotkey = HotkeySlot::Count;
-        } else if (!ImGui::IsKeyDown(ImGuiMod_Super)) {
-            for (int k = ImGuiKey_NamedKey_BEGIN; k < ImGuiKey_NamedKey_END; ++k) {
-                const ImGuiKey key = static_cast<ImGuiKey>(k);
-                const char* name = ImGui::GetKeyName(key);
-                if (!name || !name[0] || KeyNameToVK(name) == 0) continue;
-                if (!ImGui::IsKeyPressed(key, false)) continue;
-                binding->clear();
-                if (ImGui::IsKeyDown(ImGuiMod_Ctrl)) *binding += "Ctrl+";
-                if (ImGui::IsKeyDown(ImGuiMod_Alt)) *binding += "Alt+";
-                if (ImGui::IsKeyDown(ImGuiMod_Shift)) *binding += "Shift+";
-                *binding += name;
+            s_binding_conflict = -1;
+        } else if (key.binding) {
+            if (limiter_hotkeys::IsLimiterBinding(g_config.limiter_hotkeys, key.binding)) {
+                s_binding_conflict = static_cast<int>(slot);
+            } else {
+                *binding = KeybindText(key.name, key.binding);
                 s_capturing_hotkey = HotkeySlot::Count;
+                s_binding_conflict = -1;
                 changed = true;
-                break;
             }
         }
     } else {
         ImGui::TextUnformatted(binding->empty() ? "None" : binding->c_str());
         ImGui::SameLine();
-        if (ImGui::Button("Bind")) {
-            s_capturing_hotkey = slot;
-            s_binding_drawn = true;
-            Hotkeys_Rearm(slot);
-        }
+        if (ImGui::Button("Bind")) BeginKeyCapture(slot);
         if (!binding->empty()) {
             ImGui::SameLine();
             if (ImGui::Button("Clear")) {
@@ -2139,7 +2214,223 @@ static bool DrawKeybind(const char* label, std::string* binding, HotkeySlot slot
             }
         }
     }
+    if (s_binding_conflict == static_cast<int>(slot)) DrawBindingConflict();
     ImGui::PopID();
+    return changed;
+}
+
+static const char* LimiterKeybindText(int index, uint32_t binding) {
+    if (!binding) return "None";
+    struct Display {
+        uint32_t binding = 0;
+        std::string text;
+    };
+    static std::array<Display, limiter_hotkeys::kBindingCount> displays;
+    Display& display = displays[index];
+    if (display.binding == binding) return display.text.c_str();
+
+    const int vk = hotkey_edge::Unpack(binding).vk;
+    const char* name = nullptr;
+    for (int k = ImGuiKey_NamedKey_BEGIN; k < ImGuiKey_NamedKey_END; ++k) {
+        const char* candidate = ImGui::GetKeyName(static_cast<ImGuiKey>(k));
+        if (candidate && candidate[0] && KeyNameToVK(candidate) == vk) {
+            name = candidate;
+            break;
+        }
+    }
+    char fallback[8];
+    if (!name) {
+        snprintf(fallback, sizeof(fallback), "0x%02X", static_cast<unsigned>(vk));
+        name = fallback;
+    }
+    display.text = KeybindText(name, binding);
+    display.binding = binding;
+    return display.text.c_str();
+}
+
+static bool DrawLimiterKeybind(const char* label, int index, uint32_t* binding, bool editable) {
+    using namespace limiter_hotkeys;
+    const HotkeySlot slot = Hotkeys_LimiterSlot(index);
+    bool changed = false;
+    ImGui::PushID(static_cast<int>(slot));
+    ImGui::Text("%s:", label);
+    ImGui::SameLine();
+    if (editable && s_capturing_hotkey == slot) {
+        const CapturedKey key = DrawKeyCapture(slot, true);
+        switch (DecideCapture(key.cancel, key.super, key.binding)) {
+        case CaptureDecision::Assign:
+            if (HasConflict(g_config.limiter_hotkeys, index, key.binding, s_legacy_hotkey_bindings)) {
+                s_binding_conflict = static_cast<int>(slot);
+                break;
+            }
+            changed = *binding != key.binding;
+            *binding = key.binding;
+            [[fallthrough]];
+        case CaptureDecision::Cancel:
+            s_capturing_hotkey = HotkeySlot::Count;
+            s_binding_conflict = -1;
+            break;
+        case CaptureDecision::Wait:
+            break;
+        }
+    } else {
+        ImGui::TextUnformatted(LimiterKeybindText(index, *binding));
+        if (editable) {
+            ImGui::SameLine();
+            if (ImGui::Button("Bind")) BeginKeyCapture(slot);
+            if (*binding) {
+                ImGui::SameLine();
+                if (ImGui::Button("Clear")) {
+                    *binding = 0;
+                    s_binding_drawn = true;
+                    changed = true;
+                }
+            }
+        }
+    }
+    if (s_binding_conflict == static_cast<int>(slot)) DrawBindingConflict();
+    else if (HasConflict(g_config.limiter_hotkeys, index, *binding, s_legacy_hotkey_bindings))
+        ImGui::TextColored(ColWarning(), "Duplicate binding is inactive.");
+    ImGui::PopID();
+    return changed;
+}
+
+static void ResetLimiterPresetSelection() {
+    s_limiter_preset = -1;
+    if (s_capturing_hotkey >= Hotkeys_LimiterSlot(limiter_hotkeys::kActionCount) &&
+        s_capturing_hotkey < HotkeySlot::Count) {
+        s_capturing_hotkey = HotkeySlot::Count;
+        s_binding_conflict = -1;
+        s_binding_drawn = true;
+    }
+}
+
+static bool DrawLimiterHotkeys(bool editable, bool dmfg_dynamic_active) {
+    using namespace limiter_hotkeys;
+    auto& settings = g_config.limiter_hotkeys;
+    bool changed = false;
+    bool enabled = g_config.limiter_enabled;
+    if (ImGui::Checkbox("FPS Limiter Enabled", &enabled)) {
+        Config_SetLimiterEnabled(enabled);
+        NotifyLimiterChange();
+    }
+
+    static constexpr const char* actions[] = {
+        "Toggle FPS Limiter", "Enable FPS Limiter", "Disable FPS Limiter", "Enable VRR Cap",
+        "Next FPS Preset", "Previous FPS Preset", "Increase FPS", "Decrease FPS",
+    };
+    static_assert(std::size(actions) == kActionCount);
+    for (int i = 0; i < kActionCount; ++i)
+        if (DrawLimiterKeybind(actions[i], i, &settings.bindings[i], editable)) changed = true;
+
+    int step = settings.step;
+    if (ImGui::InputInt("FPS Step", &step, 0)) {
+        step = std::clamp(step, kMinStep, kMaxStep);
+        if (settings.step != step) {
+            settings.step = step;
+            changed = true;
+        }
+    }
+    if (ImGui::Checkbox("Show Limiter Notifications", &settings.notifications)) changed = true;
+    if (settings.notifications &&
+        ImGui::SliderInt("Notification Duration", &settings.notification_ms, kMinNotificationMs,
+                         kMaxNotificationMs, "%d ms", ImGuiSliderFlags_AlwaysClamp))
+        changed = true;
+
+    if (!ImGui::TreeNode("FPS Presets")) return changed;
+    ImGui::BeginDisabled(!editable || settings.preset_count >= kMaxPresets);
+    if (ImGui::Button("Add Preset")) {
+        Preset& preset = settings.presets[settings.preset_count++];
+        preset = {};
+        const int active_fps = g_user_target_fps.load(std::memory_order_relaxed);
+        preset.fps = active_fps > 0 ? ClampFps(active_fps) : kDefaultFps;
+        snprintf(preset.name, sizeof(preset.name), "%d FPS", preset.fps);
+        ResetLimiterPresetSelection();
+        changed = true;
+    }
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    ImGui::BeginDisabled(!editable);
+    if (ImGui::Button("Restore Defaults")) {
+        settings.presets = kDefaultPresets;
+        settings.preset_count = kDefaultPresetCount;
+        ResetLimiterPresetSelection();
+        changed = true;
+    }
+    ImGui::EndDisabled();
+    if (settings.preset_count >= kMaxPresets) HelpTip("You can save up to 32 FPS presets.");
+
+    for (int i = 0; i < settings.preset_count; ++i) {
+        Preset& preset = settings.presets[i];
+        ImGui::PushID(i);
+        char value[16];
+        snprintf(value, sizeof(value), "%d FPS", preset.fps);
+        char title[96];
+        if (preset.name[0] && strcmp(preset.name, value) != 0)
+            snprintf(title, sizeof(title), "%s (%s)###preset", preset.name, value);
+        else
+            snprintf(title, sizeof(title), "%s###preset", value);
+        const bool expanded = ImGui::TreeNode(title);
+        bool reordered = false;
+        if (expanded) {
+            if (ImGui::InputText("Name", preset.name, sizeof(preset.name))) changed = true;
+            int fps = preset.fps;
+            if (ImGui::InputInt("FPS", &fps, 0) && preset.fps != ClampFps(fps)) {
+                preset.fps = ClampFps(fps);
+                s_limiter_preset = -1;
+                changed = true;
+            }
+            if (ImGui::Checkbox("Include in Cycle", &preset.cycle)) {
+                s_limiter_preset = -1;
+                changed = true;
+            }
+            if (DrawLimiterKeybind("Preset Hotkey", kActionCount + i, &preset.binding, editable))
+                changed = true;
+
+            ImGui::BeginDisabled(dmfg_dynamic_active);
+            if (ImGui::Button("Apply")) {
+                const bool target_changed = g_config.target_fps != preset.fps;
+                const bool was_enabled = g_config.limiter_enabled;
+                changed = changed || target_changed || !was_enabled;
+                Config_SetTargetFps(preset.fps);
+                Config_SetLimiterEnabled(true);
+                s_limiter_preset = i;
+                if (target_changed || !was_enabled) NotifyLimiterChange();
+            }
+            ImGui::EndDisabled();
+            ImGui::SameLine();
+            ImGui::BeginDisabled(!editable || i == 0);
+            if (ImGui::Button("Move Up")) {
+                std::swap(settings.presets[i], settings.presets[i - 1]);
+                reordered = true;
+            }
+            ImGui::EndDisabled();
+            ImGui::SameLine();
+            ImGui::BeginDisabled(!editable || i + 1 == settings.preset_count);
+            if (ImGui::Button("Move Down")) {
+                std::swap(settings.presets[i], settings.presets[i + 1]);
+                reordered = true;
+            }
+            ImGui::EndDisabled();
+            ImGui::SameLine();
+            ImGui::BeginDisabled(!editable);
+            if (ImGui::Button("Delete")) {
+                for (int following = i + 1; following < settings.preset_count; ++following)
+                    settings.presets[following - 1] = settings.presets[following];
+                settings.presets[--settings.preset_count] = {};
+                reordered = true;
+            }
+            ImGui::EndDisabled();
+            ImGui::TreePop();
+        }
+        ImGui::PopID();
+        if (reordered) {
+            ResetLimiterPresetSelection();
+            changed = true;
+            break;
+        }
+    }
+    ImGui::TreePop();
     return changed;
 }
 
@@ -2150,13 +2441,15 @@ static void PublishHotkeyBinding(HotkeySlot slot, const std::string& binding) {
         std::string text;
         bool valid = false;
     };
-    static std::array<Published, static_cast<size_t>(HotkeySlot::Count)> published;
+    static std::array<Published, limiter_hotkeys::kLegacyBindingCount> published;
     Published& last = published[static_cast<size_t>(slot)];
     if (last.valid && last.text == binding) return;
     last.text = binding;
     last.valid = true;
     const ParsedKeybind kb = ParseKeybind(binding);
-    Hotkeys_SetBinding(slot, hotkey_edge::Pack(hotkey_edge::Binding{ kb.vk, kb.ctrl, kb.alt, kb.shift }));
+    const uint32_t packed = hotkey_edge::Pack(hotkey_edge::Binding{ kb.vk, kb.ctrl, kb.alt, kb.shift });
+    s_legacy_hotkey_bindings[static_cast<size_t>(slot)] = packed;
+    Hotkeys_SetBinding(slot, packed);
 }
 
 static void PublishHotkeyBindings() {
@@ -2166,9 +2459,42 @@ static void PublishHotkeyBindings() {
     PublishHotkeyBinding(HotkeySlot::Blackout, g_config.blackout_key);
     PublishHotkeyBinding(HotkeySlot::PositionCycle, g_config.osd_position_cycle_key);
     PublishHotkeyBinding(HotkeySlot::OledCare, g_config.oled_care_key);
+    static std::array<uint32_t, limiter_hotkeys::kBindingCount> published{};
+    for (int index = 0; index < limiter_hotkeys::kBindingCount; ++index) {
+        uint32_t binding = limiter_hotkeys::BindingAt(g_config.limiter_hotkeys, index);
+        if (limiter_hotkeys::HasConflict(g_config.limiter_hotkeys, index, binding, s_legacy_hotkey_bindings))
+            binding = 0;
+        if (published[index] == binding) continue;
+        published[index] = binding;
+        Hotkeys_SetBinding(Hotkeys_LimiterSlot(index), binding);
+    }
     const bool bound = Hotkeys_HasBindings();
     Blackout_SetHotkeyDemand(bound);
     s_poll_fallback.store(bound && !Hotkeys_ServiceThreadPolling(), std::memory_order_release);
+}
+
+static void ApplyLimiterHotkeys() {
+    if (!Hotkeys_HasLimiterPending()) return;
+    using namespace limiter_hotkeys;
+    const bool focused = Hotkeys_GameFocused();
+    const int original_fps = g_config.target_fps;
+    const bool originally_enabled = g_config.limiter_enabled;
+    for (int index = Hotkeys_TakeLimiter(focused); index >= 0; index = Hotkeys_TakeLimiter(focused)) {
+        if (index >= static_cast<int>(Action::Vrr)) {
+            const auto presets = DLSSPresets_Get();
+            if (presets.available && presets.mfg_mode_override == 4) continue;
+        }
+        const State next = ResolveAction(g_config.limiter_hotkeys, index,
+            {g_config.limiter_enabled, g_config.target_fps, s_limiter_preset},
+            g_user_target_fps.load(std::memory_order_relaxed));
+        if (next.target_fps != g_config.target_fps)
+            Config_SetTargetFps(next.target_fps);
+        Config_SetLimiterEnabled(next.enabled);
+        s_limiter_preset = next.current_preset;
+    }
+    if (original_fps != g_config.target_fps) RequestSaveConfig();
+    if (originally_enabled != g_config.limiter_enabled || original_fps != g_config.target_fps)
+        NotifyLimiterChange();
 }
 
 static void ApplyHotkeys() {
@@ -2252,6 +2578,7 @@ static void ApplyHotkeys() {
     if (Hotkeys_Take(HotkeySlot::OledCare))
         OLEDCare_Toggle();
 
+    ApplyLimiterHotkeys();
     UpdateOsdDemand();
 }
 
@@ -2940,6 +3267,23 @@ static void DrawOSD(reshade::api::effect_runtime* runtime) {
         ConfigOwnerLock owner;
         if (RuntimeLifecycle_IsStopping()) return;
         DrawOSDImpl(runtime);
+        const uint64_t until = s_limiter_notification_until.load(std::memory_order_relaxed);
+        if (until && GetTickCount64() < until) {
+            char label[64];
+            if (!g_config.limiter_enabled) snprintf(label, sizeof(label), "ReLimiter | Disabled");
+            else if (!g_config.target_fps) snprintf(label, sizeof(label), "ReLimiter | VRR Cap");
+            else snprintf(label, sizeof(label), "ReLimiter | %d FPS", g_config.target_fps);
+            const auto& style = ImGui::GetStyle();
+            const ImVec2 size = ImGui::CalcTextSize(label);
+            const ImVec2 padding = style.WindowPadding;
+            const ImVec2 display = ImGui::GetIO().DisplaySize;
+            const float right = display.x - padding.x;
+            const float bottom = display.y - padding.y;
+            const ImVec2 top_left{right - size.x - 2 * padding.x, bottom - size.y - 2 * padding.y};
+            auto* draw = ImGui::GetForegroundDrawList();
+            draw->AddRectFilled(top_left, {right, bottom}, ImGui::GetColorU32(ImGuiCol_PopupBg), style.WindowRounding);
+            draw->AddText({top_left.x + padding.x, top_left.y + padding.y}, ImGui::GetColorU32(ImGuiCol_Text), label);
+        }
     }
     catch (...) {
         OutputDebugStringA("ReLimiter: OSD callback rejected an exception.\n");
@@ -2949,9 +3293,13 @@ static void DrawOSD(reshade::api::effect_runtime* runtime) {
 // State transitions hold the config owner lock. Blackout and OLED Care draw
 // native windows on their own worker; neither needs a ReShade ImGui frame.
 static void UpdateOsdDemandLocked() {
-    const auto demand = osd_overlay_policy::Resolve(s_runtime_count, s_overlay_registered, g_config.osd_enabled);
+    if (!g_config.limiter_hotkeys.notifications)
+        s_limiter_notification_until.store(0, std::memory_order_relaxed);
+    const bool wants_overlay = g_config.osd_enabled ||
+        s_limiter_notification_until.load(std::memory_order_relaxed) != 0;
+    const auto demand = osd_overlay_policy::Resolve(s_runtime_count, s_overlay_registered, wants_overlay);
     s_registration_pending.store(demand.change_registration, std::memory_order_release);
-    const bool showing = demand.drawing;
+    const bool showing = demand.drawing && g_config.osd_enabled;
     if (showing != s_showing) {
         s_showing = showing;
         s_cadence_consumer.Reopen();
@@ -2990,11 +3338,25 @@ static void UpdateOsdDemand() {
     if (!RuntimeLifecycle_IsStopping()) UpdateOsdDemandLocked();
 }
 
+static void NotifyLimiterChange() {
+    if (!g_config.limiter_hotkeys.notifications) return;
+    s_limiter_notification_until.store(GetTickCount64() + g_config.limiter_hotkeys.notification_ms,
+                                       std::memory_order_release);
+    UpdateOsdDemand();
+}
+
 static void CancelKeyCapture() {
     s_capturing_hotkey = HotkeySlot::Count;
+    s_binding_conflict = -1;
     s_binding_drawn = false;
     s_capture_runtime.store(nullptr, std::memory_order_release);
     Hotkeys_SetSuppressed(false);
+}
+
+static void EndLimiterTyping() {
+    Hotkeys_SetLimiterTyping(false);
+    s_limiter_typing_drawn = false;
+    s_limiter_typing_runtime.store(nullptr, std::memory_order_release);
 }
 
 static void OnRuntimeInit(reshade::api::effect_runtime*) {
@@ -3012,6 +3374,7 @@ static void OnRuntimeDestroy(reshade::api::effect_runtime* runtime) {
     ConfigOwnerLock owner;
     if (RuntimeLifecycle_IsStopping()) return;
     if (s_capture_runtime.load(std::memory_order_relaxed) == runtime) CancelKeyCapture();
+    if (s_limiter_typing_runtime.load(std::memory_order_relaxed) == runtime) EndLimiterTyping();
     if (s_panel.runtime == runtime) s_panel.runtime = nullptr;
     s_details.Close(runtime);
     if (s_runtime_count > 0) --s_runtime_count;
@@ -3022,12 +3385,20 @@ static void OnOsdPresent(reshade::api::effect_runtime* runtime) {
     RuntimeCallbackGuard callback;
     if (callback.IsStopping()) return;
     const bool close_details = s_details.MissedDraw(runtime);
-    if (!close_details && !Hotkeys_HasPending() && !s_poll_fallback.load(std::memory_order_acquire) &&
+    const uint64_t notification = s_limiter_notification_until.load(std::memory_order_acquire);
+    const bool notification_expired = notification && GetTickCount64() >= notification;
+    if (!close_details && !notification_expired && !Hotkeys_HasPending() &&
+        !s_poll_fallback.load(std::memory_order_acquire) &&
         !s_registration_pending.load(std::memory_order_acquire) &&
+        s_limiter_typing_runtime.load(std::memory_order_acquire) != runtime &&
         s_capture_runtime.load(std::memory_order_acquire) != runtime) return;
     try {
         ConfigOwnerLock owner;
         if (RuntimeLifecycle_IsStopping()) return;
+        if (notification_expired && s_limiter_notification_until.load(std::memory_order_relaxed) == notification) {
+            s_limiter_notification_until.store(0, std::memory_order_relaxed);
+            UpdateOsdDemand();
+        }
         if (close_details) {
             s_details.Close(runtime);
             UpdateOsdDemand();
@@ -3036,6 +3407,10 @@ static void OnOsdPresent(reshade::api::effect_runtime* runtime) {
             if (!s_binding_drawn) CancelKeyCapture();
             s_binding_drawn = false;
         }
+        if (s_limiter_typing_runtime.load(std::memory_order_relaxed) == runtime) {
+            if (!s_limiter_typing_drawn) EndLimiterTyping();
+            s_limiter_typing_drawn = false;
+        }
         ApplyHotkeys();
         // API 18 dispatches reshade_present AFTER draw_gui returns. Its event
         // lists are global unsynchronized vectors: never mutate the overlay
@@ -3043,11 +3418,13 @@ static void OnOsdPresent(reshade::api::effect_runtime* runtime) {
         if (s_registration_pending.load(std::memory_order_relaxed)) {
             std::lock_guard<std::mutex> transition(s_transition_lock);
             if (RuntimeLifecycle_IsStopping()) return;
-            if (g_config.osd_enabled)
+            const bool wants_overlay = g_config.osd_enabled ||
+                s_limiter_notification_until.load(std::memory_order_relaxed) != 0;
+            if (wants_overlay)
                 reshade::register_event<reshade::addon_event::reshade_overlay>(DrawOSD);
             else
                 reshade::unregister_event<reshade::addon_event::reshade_overlay>(DrawOSD);
-            s_overlay_registered = g_config.osd_enabled;
+            s_overlay_registered = wants_overlay;
             UpdateOsdDemandLocked();
         }
     } catch (...) {
@@ -3060,11 +3437,14 @@ void RegisterOSD() {
     // ReShade may reload the add-on before gameplay using its retained image.
     s_panel.runtime = nullptr;
     s_details.Reset();
+    s_limiter_preset = -1;
+    s_limiter_notification_until.store(0, std::memory_order_relaxed);
     s_runtime_count = 0;
     s_sensor_mask = 0;
     s_showing = s_readout = false;
     Hotkeys_SetSuppressed(true); // reject prior-lifetime edges, including held keys
     CancelKeyCapture();
+    EndLimiterTyping();
     PublishHotkeyBindings();
     s_overlay_registered = g_config.osd_enabled;
     if (s_overlay_registered) reshade::register_event<reshade::addon_event::reshade_overlay>(DrawOSD);

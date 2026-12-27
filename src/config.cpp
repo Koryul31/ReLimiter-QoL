@@ -13,6 +13,7 @@
 #include "fg_present_order.h"
 #include <Windows.h>
 #include <cerrno>
+#include <charconv>
 #include <climits>
 #include <cmath>
 #include <cstdlib>
@@ -46,6 +47,15 @@ static std::vector<OSDPreset> s_user_presets;
 static char s_shared_presets_path[MAX_PATH] = {};
 static OSDPreset s_default_preset = {};  // [OSD_Default_Preset] of the shared presets file; empty when not shared
 static constexpr const char* kDefaultPresetSection = "OSD_Default_Preset";
+static constexpr const char* kLimiterSection = "LimiterHotkeys";
+static constexpr std::array<const char*, limiter_hotkeys::kActionCount> kLimiterBindingKeys{{
+    "toggle_limiter", "enable_limiter", "disable_limiter", "enable_vrr",
+    "next_preset", "previous_preset", "increase_fps", "decrease_fps",
+}};
+static std::atomic<uint32_t> s_limiter_suspend_generation{0};
+// The INI owner's last complete image. Skip untouched/default settings on FPS saves.
+static limiter_hotkeys::Settings s_saved_limiter_hotkeys;
+static bool s_limiter_image_known = true;
 static SRWLOCK s_owner_lock = SRWLOCK_INIT;
 
 void Config_LockOwner() noexcept { AcquireSRWLockExclusive(&s_owner_lock); }
@@ -149,6 +159,90 @@ static void WriteINIInt(const char* section, const char* key, int val,
 static void WriteINIBool(const char* section, const char* key, bool val,
                           const char* path) {
     WriteINIString(section, key, val ? "true" : "false", path);
+}
+
+static int ReadLimiterInt(const char* key, int fallback, const char* path) {
+    const std::string text = ReadINIString(kLimiterSection, key, "", path);
+    int result = 0;
+    const char* end = text.data() + text.size();
+    const auto parsed = std::from_chars(text.data(), end, result);
+    return parsed.ec == std::errc{} && parsed.ptr == end ? result : fallback;
+}
+
+static limiter_hotkeys::Settings ReadLimiterHotkeys(const char* path) {
+    using namespace limiter_hotkeys;
+    Settings settings;
+    for (size_t i = 0; i < kLimiterBindingKeys.size(); ++i)
+        settings.bindings[i] = SanitizeBinding(static_cast<uint32_t>(ReadLimiterInt(kLimiterBindingKeys[i], 0, path)));
+    settings.step = std::clamp(ReadLimiterInt("step", settings.step, path), kMinStep, kMaxStep);
+    settings.notifications = ReadINIBool(kLimiterSection, "notifications", settings.notifications, path);
+    settings.notification_ms = std::clamp(ReadLimiterInt("notification_ms", settings.notification_ms, path),
+                                          kMinNotificationMs, kMaxNotificationMs);
+    const int count = ReadLimiterInt("preset_count", -1, path);
+    if (count < 0) return settings;
+
+    settings.preset_count = 0;
+    settings.presets = {};
+    for (int i = 0; i < std::min(count, kMaxPresets); ++i) {
+        char key[32];
+        snprintf(key, sizeof(key), "preset_%d_fps", i + 1);
+        const int fps = ReadLimiterInt(key, 0, path);
+        if (fps < kMinFps || fps > kMaxFps) continue;
+        Preset& preset = settings.presets[settings.preset_count++];
+        preset.fps = fps;
+        snprintf(key, sizeof(key), "preset_%d_name", i + 1);
+        const auto name = ReadINIString(kLimiterSection, key, "", path);
+        snprintf(preset.name, sizeof(preset.name), "%s", name.c_str());
+        snprintf(key, sizeof(key), "preset_%d_binding", i + 1);
+        preset.binding = SanitizeBinding(static_cast<uint32_t>(ReadLimiterInt(key, 0, path)));
+        snprintf(key, sizeof(key), "preset_%d_cycle", i + 1);
+        preset.cycle = ReadINIBool(kLimiterSection, key, true, path);
+    }
+    return settings;
+}
+
+static bool SameLimiterHotkeys(const limiter_hotkeys::Settings& a, const limiter_hotkeys::Settings& b) {
+    if (a.bindings != b.bindings || a.step != b.step || a.notifications != b.notifications ||
+        a.notification_ms != b.notification_ms || a.preset_count != b.preset_count) return false;
+    for (int i = 0; i < limiter_hotkeys::PresetCount(a); ++i) {
+        const auto& lhs = a.presets[i];
+        const auto& rhs = b.presets[i];
+        if (lhs.fps != rhs.fps || lhs.binding != rhs.binding || lhs.cycle != rhs.cycle ||
+            strcmp(lhs.name, rhs.name) != 0) return false;
+    }
+    return true;
+}
+
+static void WriteLimiterHotkeys(const limiter_hotkeys::Settings& settings, const char* path) {
+    if (s_limiter_image_known && SameLimiterHotkeys(settings, s_saved_limiter_hotkeys)) return;
+    s_limiter_image_known = false;
+    const char* section = kLimiterSection;
+    for (size_t i = 0; i < kLimiterBindingKeys.size(); ++i)
+        WriteINIInt(section, kLimiterBindingKeys[i], static_cast<int>(settings.bindings[i]), path);
+    WriteINIInt(section, "step", settings.step, path);
+    WriteINIBool(section, "notifications", settings.notifications, path);
+    WriteINIInt(section, "notification_ms", settings.notification_ms, path);
+    const int count = limiter_hotkeys::PresetCount(settings);
+    for (int i = 0; i < count; ++i) {
+        const auto& preset = settings.presets[i];
+        char key[32];
+        snprintf(key, sizeof(key), "preset_%d_fps", i + 1);
+        WriteINIInt(section, key, preset.fps, path);
+        snprintf(key, sizeof(key), "preset_%d_name", i + 1);
+        char quoted[sizeof(preset.name) + 2];
+        snprintf(quoted, sizeof(quoted), "\"%s\"", preset.name);
+        WriteINIString(section, key, quoted, path);
+        snprintf(key, sizeof(key), "preset_%d_binding", i + 1);
+        WriteINIInt(section, key, static_cast<int>(preset.binding), path);
+        snprintf(key, sizeof(key), "preset_%d_cycle", i + 1);
+        WriteINIBool(section, key, preset.cycle, path);
+    }
+    // Ignore any trailing entries left by a reorder/delete, including from older snapshots.
+    WriteINIInt(section, "preset_count", count, path);
+    if (s_ini_write_error == ERROR_SUCCESS) {
+        s_saved_limiter_hotkeys = settings;
+        s_limiter_image_known = true;
+    }
 }
 
 // ── Clamp helper ──
@@ -446,6 +540,9 @@ static void ReadConfigFile(HMODULE hModule) {
     const char* P = s_ini_path;
 
     LOG_INFO("Config: reading values...");
+    g_config.limiter_hotkeys = ReadLimiterHotkeys(P);
+    s_saved_limiter_hotkeys = g_config.limiter_hotkeys;
+    s_limiter_image_known = true;
     g_config.target_fps              = ReadINIInt(S, "target_fps", 0, P);
     g_config.enforcement_marker      = ReadINIString(S, "enforcement_marker", "SimulationStart", P);
     g_config.initial_wake_guard_us   = ReadINIDouble(S, "initial_wake_guard_us", 800.0, P);
@@ -601,6 +698,8 @@ void LoadConfig(HMODULE hModule) {
         s_save_stopping = false;
     }
     ReadConfigFile(hModule);
+    g_config.limiter_enabled = true;
+    s_limiter_suspend_generation.store(0, std::memory_order_relaxed);
     const char* S = "FrameLimiter";
     const char* P = s_ini_path;
     if (!*P) {
@@ -665,6 +764,7 @@ static void WriteConfigSnapshot(const ConfigSaveSnapshot& snapshot) {
     const Config& config = snapshot.settings;
     const char* S = "FrameLimiter";
     const char* P = snapshot.ini_path.data();
+    WriteLimiterHotkeys(config.limiter_hotkeys, P);
 
     // ── Core ──
     WriteINIInt(S, "target_fps", config.target_fps, P);
@@ -1023,6 +1123,25 @@ void Config_SetExternalPacing(bool active) {
 
 bool Config_ExternalPacing() noexcept { return s_external_pacing.load(std::memory_order_relaxed); }
 
+void Config_SetTargetFps(int saved_fps) noexcept {
+    g_config.target_fps = saved_fps;
+    DisplayState_PublishTargetFps();
+}
+
+uint32_t Config_LimiterSuspendGeneration() noexcept {
+    return s_limiter_suspend_generation.load(std::memory_order_acquire);
+}
+
+void Config_SetLimiterEnabled(bool enabled) {
+    if (g_config.limiter_enabled == enabled) return;
+    g_config.limiter_enabled = enabled;
+    // The downstream FG clock can discard a residual grid interval before the
+    // regular pipeline publishes its ownership change.
+    if (!enabled) s_limiter_suspend_generation.fetch_add(1, std::memory_order_release);
+    Config_ApplyPacingPipeline();
+    if (enabled) s_limiter_suspend_generation.fetch_add(1, std::memory_order_release);
+}
+
 void Config_ApplyPacingPipeline() {
     PacingPipelineConfig pipeline = PacingPipelineConfigFrom(g_config);
     // The pacing preference meets the developer keys here, once: the pipeline carries only the effective rank, hold
@@ -1045,7 +1164,7 @@ void Config_ApplyPacingPipeline() {
     // saved mode as it is.
     pipeline.test_mode = PacingPipeline_ExternalTestMode(
         PacingPipeline_EffectiveTestMode(g_config.pacing_test_mode, g_config.developer_settings),
-        s_external_pacing.load(std::memory_order_relaxed));
+        !g_config.limiter_enabled || s_external_pacing.load(std::memory_order_relaxed));
     const bool unified = PacingPipeline_ClampConfig(pipeline).unified;
     NvAPI_PrepareUnifiedKey(unified);
     PacingPipeline_SetConfig(pipeline);
