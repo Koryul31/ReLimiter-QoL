@@ -53,6 +53,11 @@
 #include <algorithm>
 #include <cstdint>
 
+// A limit change can suspend and resume between two flips. Only a plan from the active generation may place a flip.
+constexpr bool FgFlipGateAcceptsPlan(uint32_t active_generation, uint32_t plan_generation) noexcept {
+    return (active_generation & 1u) == 0 && active_generation == plan_generation;
+}
+
 struct FgFlipGateRule {
     static constexpr int64_t kGiveBack = 100;   // the step's share given back per flip, as 1/kGiveBack
     int64_t give_back = kGiveBack;              // developer key fg_flip_gate_give_back while the dial is measured
@@ -69,6 +74,14 @@ struct FgFlipGateRule {
 
     int64_t Step() const noexcept { return cycle / outputs; }
     int64_t Distance(int64_t step) const noexcept { return step - step / (give_back > 0 ? give_back : kGiveBack); }
+
+    // Forget the limiter's grid while retaining the last flip and DLSS-G's own spacing.
+    void DiscardPacerCycle() noexcept {
+        last_cycle = 0;
+        cycle = 0;
+        earliest = 0;
+        held = false;
+    }
 
     // A cycle's first generated frame's gate is to be let go. `pacer_cycle`: the pacer's grid interval for the frame,
     // 0 where it has no plan for it. `flips`: the cycle's flips (2 at 2x). `phase`: developer key fg_flip_gate_cover,

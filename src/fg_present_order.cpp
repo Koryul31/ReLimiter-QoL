@@ -1,5 +1,6 @@
 #include "fg_present_order.h"
 #if defined(_WIN64) && defined(RELIMITER_FG_PRESENT_ORDER)
+#include "config.h"
 #include "fg_present_order_rule.h"
 #include "fg_break_window_rule.h"
 #include "fg_flip_gate_rule.h"
@@ -381,6 +382,7 @@ constexpr unsigned kCycleRing = 32;
 std::atomic<uint64_t> cycle_marker[kCycleRing];
 std::atomic<int64_t> cycle_ticks[kCycleRing];
 std::atomic<int64_t> cycle_input[kCycleRing];
+std::atomic<uint32_t> cycle_suspend_generation[kCycleRing];
 std::atomic<uint64_t> cycle_frame[kCycleRing];
 std::atomic<uint64_t> done_marker[kCycleRing];
 std::atomic<int64_t> done_qpc[kCycleRing];
@@ -470,9 +472,11 @@ void GateDropLocked() noexcept {
 void GateNoteMarker(uint64_t value) noexcept {
     int64_t cycle = 0, input = 0;
     uint64_t frame = 0;
+    uint32_t suspend_generation = 0;
     if (auto* scope = StreamlineInputScope::Current()) {
         cycle = scope->order_cycle;
         input = scope->order_input;
+        suspend_generation = scope->order_suspend_generation;
         frame = scope->claimed_frame;
         scope->order_cycle = 0;
         scope->order_input = 0;
@@ -481,21 +485,21 @@ void GateNoteMarker(uint64_t value) noexcept {
     cycle_marker[slot].store(0, relaxed);
     cycle_ticks[slot].store(cycle, relaxed);
     cycle_input[slot].store(input, relaxed);
+    cycle_suspend_generation[slot].store(suspend_generation, relaxed);
     cycle_frame[slot].store(frame, relaxed);
     cycle_marker[slot].store(value, std::memory_order_release);
 }
-int64_t GateCycleOf(uint64_t value) noexcept {
+struct GatePlan {
+    int64_t cycle = 0;
+    int64_t input = 0;
+};
+// The pacer's interval and FG input target, if this marker's plan belongs to the active limiter generation.
+GatePlan GatePlanOf(uint64_t value, uint32_t suspend_generation, bool needs_input) noexcept {
     const unsigned slot = static_cast<unsigned>(value % kCycleRing);
-    if (cycle_marker[slot].load(std::memory_order_acquire) != value) return 0;
-    const int64_t cycle = cycle_ticks[slot].load(relaxed);
-    return cycle_marker[slot].load(std::memory_order_acquire) == value ? cycle : 0;
-}
-// The release target of the FG input of marker `value`'s frame as the pacer noted it, 0 where it noted none.
-int64_t GateInputOf(uint64_t value) noexcept {
-    const unsigned slot = static_cast<unsigned>(value % kCycleRing);
-    if (cycle_marker[slot].load(std::memory_order_acquire) != value) return 0;
-    const int64_t input = cycle_input[slot].load(relaxed);
-    return cycle_marker[slot].load(std::memory_order_acquire) == value ? input : 0;
+    if (cycle_marker[slot].load(std::memory_order_acquire) != value ||
+        !FgFlipGateAcceptsPlan(suspend_generation, cycle_suspend_generation[slot].load(relaxed))) return {};
+    const GatePlan plan{cycle_ticks[slot].load(relaxed), needs_input ? cycle_input[slot].load(relaxed) : 0};
+    return cycle_marker[slot].load(std::memory_order_acquire) == value ? plan : GatePlan{};
 }
 // The game's frame id of marker `value`'s frame (the frame its proxy Present presented), 0 where none was claimed.
 uint64_t GateFrameOf(uint64_t value) noexcept {
@@ -1522,6 +1526,7 @@ int64_t AheadEntryTime(uint32_t epoch, uint32_t cycle, int index, int64_t spacin
     bool* by_flip) noexcept {
     *by_flip = false;
     for (;;) {
+        if ((Config_LimiterSuspendGeneration() & 1u) != 0) return own;
         int64_t first = 0, step = 0;
         if (GridOf(epoch, cycle, &first, &step)) {
             if (step != 0) return own;
@@ -1804,6 +1809,7 @@ DWORD WINAPI GateClock(void*) noexcept {
     PacingFlipPlan frame_plan = PacingFlipPlan::None;
     int64_t frame_input = 0;
     uint64_t frame_id = 0;   // the game's frame id of the cycle's frame, as its proxy Present claimed it
+    uint32_t suspend_generation = Config_LimiterSuspendGeneration();
     while (!gate_stop.load(relaxed)) {
         AcquireSRWLockShared(&lock);
         const uint32_t head = gate_head.load(std::memory_order_acquire);
@@ -1816,6 +1822,21 @@ DWORD WINAPI GateClock(void*) noexcept {
             WaitForSingleObject(gate_event.load(relaxed), 50);
             continue;
         }
+        const uint32_t current_generation = Config_LimiterSuspendGeneration();
+        if (current_generation != suspend_generation) {
+            // Even an OFF/ON pair between flips retires the previous grid and its measurements.
+            suspend_generation = current_generation;
+            gate_rule.DiscardPacerCycle();
+            gate_phase.Reset();
+            gate_fit.Reset();
+            fit_first = 0;
+            grid_word.store(0, std::memory_order_seq_cst);
+            gate_fit_gap.store(0, relaxed);
+            gate_phase_cycles.store(0, relaxed);
+            gate_phase_us.store(0, relaxed);
+            gate_fit_us.store(0, relaxed);
+        }
+        const bool pacing = (suspend_generation & 1u) == 0;
         const int64_t bound_qpc = entry.enqueued + frequency * kGateMostMs / 1000;
         const bool stamps = entry.stamped && ready_event != nullptr;
         GateSeen row;
@@ -1835,13 +1856,13 @@ DWORD WINAPI GateClock(void*) noexcept {
         int64_t work_seen = 0;
         bool bounded = false;
         const bool acting = g_fg_present_ahead.load(relaxed) >= 3 && !RuntimeLifecycle_IsStopping();
-        const int cover = acting ? g_fg_flip_gate_cover.load(relaxed) : 0;
+        const int cover = acting && pacing ? g_fg_flip_gate_cover.load(relaxed) : 0;
         const bool phase_key = cover > 0;
         if (!phase_key && gate_phase.count != 0) gate_phase.Reset();
-        const int fit = acting ? g_fg_flip_gate_fit.load(relaxed) : 0;
+        const int fit = acting && pacing ? g_fg_flip_gate_fit.load(relaxed) : 0;
         const bool fit_key = fit > 0;
         if (!fit_key && gate_fit.count != 0) gate_fit.Reset();
-        const bool entry_key = acting && g_fg_flip_gate_entry.load(relaxed) > 0;
+        const bool entry_key = acting && pacing && g_fg_flip_gate_entry.load(relaxed) > 0;
         bool grid_said = false;   // the cycle's first flip has been said for the presenting thread
         if (acting) {
             if (entry.index == 0) {
@@ -1849,13 +1870,14 @@ DWORD WINAPI GateClock(void*) noexcept {
                 generated_marker = entry.marker;
                 // The pacer's interval for this frame: where it held the frame's FG input to its grid, or had a plan
                 // for it and did not hold (the frame was late for its slot); 0 where it had none.
-                const int64_t noted = GateCycleOf(entry.marker);
+                const GatePlan plan = GatePlanOf(entry.marker, suspend_generation, detailed || phase_key);
+                const int64_t noted = plan.cycle;
                 const int64_t cycle = noted < 0 ? -noted : noted;
                 (noted > 0 ? gate_planned : noted < 0 ? gate_late : gate_unplanned).fetch_add(1, relaxed);
                 frame_plan = noted > 0 ? PacingFlipPlan::Held : noted < 0 ? PacingFlipPlan::Late : PacingFlipPlan::None;
                 // For the capture's rows and the key fg_flip_gate_cover: not read where neither is on (a capture that
                 // starts inside a cycle gets that cycle's later flips without them).
-                frame_input = detailed || phase_key ? GateInputOf(entry.marker) : 0;
+                frame_input = plan.input;
                 frame_id = detailed ? GateFrameOf(entry.marker) : 0;
                 // fg_flip_gate_cover: the first flip's place on the pacer's grid, where the pacer held this frame's
                 // FG input to its target and enough cycles of this binding and multiplier have said what they needed.
@@ -2587,7 +2609,8 @@ void FgPresentOrder_AfterSignalActive(ID3D12CommandQueue* queue) noexcept {
     }
 }
 
-void FgPresentOrder_NotePlanActive(bool held, double interval_us, int64_t target_qpc) noexcept {
+void FgPresentOrder_NotePlanActive(bool held, double interval_us, int64_t target_qpc,
+    uint32_t suspend_generation) noexcept {
     using namespace fg_present_order;
     if (auto* scope = StreamlineInputScope::Current()) {
         const int64_t ticks = interval_us > 0.0 && frequency > 0
@@ -2595,6 +2618,7 @@ void FgPresentOrder_NotePlanActive(bool held, double interval_us, int64_t target
         scope->order_cycle = held ? ticks : -ticks;
         // The input's release: its target where it is held to the grid, else now (it is let through at once).
         scope->order_input = held && target_qpc > 0 ? target_qpc : Qpc();
+        scope->order_suspend_generation = suspend_generation;
     }
 }
 

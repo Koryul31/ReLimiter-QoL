@@ -1540,6 +1540,7 @@ bool GpuPresent_BeginFgInput(uint64_t native,const GpuPresentFgInput& input) noe
     const auto begin=Qpc();
     ObserveFgRoute(native,input,begin);
     const PacingPlanKey key{PacingIdentityDomain::NvApiFrame,input.producer,input.controller,input.source};
+    const uint32_t suspend_generation=Config_LimiterSuspendGeneration();
     PacingFramePlan plan;
     const auto claim=g_frame_plans.ClaimOutput(key,PacingRung::FgInputWait,&plan);
     if(claim==FramePlanClaim::OtherRung)return false; // no substitute wait; the route stays qualified
@@ -1637,7 +1638,7 @@ bool GpuPresent_BeginFgInput(uint64_t native,const GpuPresentFgInput& input) noe
     }
     // fg_present_ahead 3 and 4 (the ordering unit not ordering: one load and a branch): whether this input is held to
     // the grid, the grid's interval and the release target go with this scope's marker, for the flip gate.
-    FgPresentOrder_NotePlan(outcome==PacingPlanStatus::Held,plan.interval_us,trace.target_qpc);
+    FgPresentOrder_NotePlan(outcome==PacingPlanStatus::Held,plan.interval_us,trace.target_qpc,suspend_generation);
     trace.queue=native;trace.swapchain=input.swapchain;trace.present_sequence=0;
     trace.plan_status=static_cast<uint8_t>(outcome);
     RecordOutcome(plan,PacingRung::FgInputWait,outcome,trace.target_qpc,Qpc());

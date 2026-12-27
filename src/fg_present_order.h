@@ -198,7 +198,8 @@ void FgPresentOrder_Service(bool fg_presenting, int fg_multiplier) noexcept;
 void FgPresentOrder_BeforeExecuteActive(ID3D12CommandQueue* queue, FgPresentOrder_FenceFn native_signal,
     FgPresentOrder_FenceFn native_wait) noexcept;
 void FgPresentOrder_NoteQueueWaitActive(ID3D12CommandQueue* queue, ID3D12Fence* fence, uint64_t value) noexcept;
-void FgPresentOrder_NotePlanActive(bool held, double interval_us, int64_t target_qpc) noexcept;
+void FgPresentOrder_NotePlanActive(bool held, double interval_us, int64_t target_qpc,
+    uint32_t suspend_generation) noexcept;
 void FgPresentOrder_NotePresentQueueActive(void* queue) noexcept;
 // ReShade's present event, in front of the native Present (no thread in a cycle woken ahead: one load and a branch):
 // the swapchain's queue, for the gate of a Present of such a cycle.
@@ -247,10 +248,11 @@ inline void FgPresentOrder_NoteQueueWait(ID3D12CommandQueue* queue, ID3D12Fence*
 // The FG input wait's outcome for the frame of the current proxy Present scope (the unit not ordering, which is tested
 // first: one load and a branch): the pacer's grid interval for the input, whether it holds the input to the grid
 // (a planned input not held was late for its slot), and the release target it resolved for a held input.
-inline void FgPresentOrder_NotePlan(bool held, double interval_us, int64_t target_qpc) noexcept {
+inline void FgPresentOrder_NotePlan(bool held, double interval_us, int64_t target_qpc,
+    uint32_t suspend_generation) noexcept {
     if (g_fg_present_order_queue.load(std::memory_order_relaxed) != nullptr &&
         g_fg_present_ahead.load(std::memory_order_relaxed) >= 3)
-        FgPresentOrder_NotePlanActive(held, interval_us, target_qpc);
+        FgPresentOrder_NotePlanActive(held, interval_us, target_qpc, suspend_generation);
 }
 // Queue Execute detour, in front of the native call, outermost calls only. The ordering's queue is tested first, so
 // where the unit does not order (hardware flip metering, no frame generation) this gate is one load and a branch.

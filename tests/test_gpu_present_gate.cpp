@@ -10,6 +10,7 @@
 #ifdef _WIN64
 static bool generic_binding_current = true;
 bool StreamlineHandoff_IsCurrent(uint64_t) noexcept { return generic_binding_current; }
+uint32_t Config_LimiterSuspendGeneration() noexcept { return 0; }
 #endif
 #include <cmath>
 #include <cstdio>

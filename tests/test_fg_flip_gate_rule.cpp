@@ -115,6 +115,59 @@ namespace
         CHECK(shown.real == shown.generated + kHalf);
     }
 
+    void APlanBelongsToOneLimiterGeneration()
+    {
+        CHECK(FgFlipGateAcceptsPlan(0, 0));
+        CHECK(!FgFlipGateAcceptsPlan(1, 0));
+        CHECK(!FgFlipGateAcceptsPlan(1, 1));
+        CHECK(!FgFlipGateAcceptsPlan(2, 0));
+        CHECK(!FgFlipGateAcceptsPlan(2, 1));
+        CHECK(FgFlipGateAcceptsPlan(2, 2));
+        CHECK(!FgFlipGateAcceptsPlan(4, 2));
+    }
+
+    void SuspendingDiscardsTheCarriedInterval()
+    {
+        Rule rule;
+        const Shown first = Show(rule, OnTime(100'000));
+        const Shown held = Show(rule, OnTime(first.real + 500));
+        CHECK(held.held);
+        CHECK(rule.last_cycle == kCycle);
+        rule.DiscardPacerCycle();
+        CHECK(rule.last_flip == held.real);
+
+        const Frame uncapped{held.real + 500, held.real + 800, 0};
+        const Shown shown = Show(rule, uncapped);
+        CHECK(!shown.held);
+        CHECK(shown.generated == uncapped.work);
+        CHECK(shown.real == shown.generated + kSpacing);
+        CHECK(rule.last_cycle == 0);
+
+        const Shown resumed = Show(rule, OnTime(shown.real + 500));
+        CHECK(resumed.held);
+        CHECK(resumed.generated == shown.real + kHalf - kBack);
+        CHECK(resumed.real == resumed.generated + kHalf);
+    }
+
+    void SuspendingAnActiveCycleKeepsDlssSpacing()
+    {
+        Rule rule;
+        const Shown first = Show(rule, OnTime(100'000));
+        const Frame early = OnTime(first.real + 500);
+        rule.Begin(early.cycle);
+        const int64_t generated = rule.Generated(early.work, early.done);
+        rule.Flipped(0, false, generated);
+        CHECK(rule.held);
+        CHECK(rule.Later(1, kSpacing, kMostSpacing) == generated + kHalf);
+
+        rule.DiscardPacerCycle();
+        CHECK(!rule.held);
+        CHECK(rule.cycle == 0);
+        CHECK(rule.Later(1, kSpacing, kMostSpacing) == generated + kSpacing);
+        rule.Flipped(1, true, generated + kSpacing, kSpacing);
+        CHECK(rule.last_cycle == 0);
+    }
+
     // The hold's limit counts from frame generation's completion, not from the frame's own work (which may have
     // stood behind the gate in front of it): no generated flip is held past half a cycle after its generation, and
     // none comes before its work.
@@ -776,6 +829,9 @@ int main()
 {
     OnTheGridNothingIsHeld();
     AnEarlyFrameKeepsTheDistance();
+    APlanBelongsToOneLimiterGeneration();
+    SuspendingDiscardsTheCarriedInterval();
+    SuspendingAnActiveCycleKeepsDlssSpacing();
     TheLimitCountsFromGeneration();
     ALateFrameIsGivenBackWithoutAPair();
     TheRealFlipGivesWayToTheNextFrame();
