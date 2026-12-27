@@ -54,7 +54,7 @@ The OSD shows real-time stats organized by category:
 - **DLSS** — Quality Level, Features, Resolution, Presets, Versions (see [DLSS Info on OSD](#dlss-info-on-osd))
 - **System** — GPU Temp, GPU Clock, GPU Usage, VRAM, CPU Usage, RAM
 
-Toggle the OSD on/off with the keybind (default: PageUp). Every element can be individually enabled or disabled in the settings panel.
+Assign an OSD toggle key in the settings panel. Every element can be individually enabled or disabled there.
 
 ### OSD Presets
 

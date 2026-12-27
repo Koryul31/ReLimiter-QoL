@@ -283,7 +283,7 @@ The INI key is `pacing_preference` under `[FrameLimiter]`: `latency`, `balanced`
 
 ## On-Screen Display (OSD)
 
-Enable **Show OSD** in the OSD section. The default visibility key is **PageUp**, and keybinds can include Ctrl, Alt or Shift.
+Enable **Show OSD** in the OSD section. Assign the **OSD Toggle Key** if you want a shortcut. Keybinds can include Ctrl, Alt or Shift.
 
 ### Available Readings
 
@@ -663,7 +663,7 @@ Keys removed by earlier versions are dropped the same way: `pacing_method`, `smo
 | Key | Default | Values / purpose |
 |-----|---------|------------------|
 | `osd_enabled` | false | Show OSD |
-| `osd_toggle_key` | PageUp | Toggle OSD visibility |
+| `osd_toggle_key` | Unassigned | Toggle OSD visibility |
 | `osd_position_cycle_key` | Unassigned | Move OSD between corners |
 | `osd_preset_prev_key` / `osd_preset_next_key` | Unassigned | Cycle presets |
 | `shared_presets` | false | Share presets across games |

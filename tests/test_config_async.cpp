@@ -2614,7 +2614,11 @@ void TestLimiterHotkeysRoundTripAndSuspend() {
     Reset(false, false, {{"target_fps", "75"}, {"shared_presets", "true"}});
     CHECK(g_config.limiter_enabled && Config_LimiterSuspendGeneration() == 0);
     CHECK(g_config.limiter_hotkeys.preset_count == kDefaultPresetCount);
-    CHECK(BindingAt(g_config.limiter_hotkeys, 0) == 0);
+    for (int i = 0; i < kBindingCount; ++i)
+        CHECK(BindingAt(g_config.limiter_hotkeys, i) == 0);
+    CHECK(g_config.osd_toggle_key.empty() && g_config.osd_position_cycle_key.empty());
+    CHECK(g_config.osd_preset_prev_key.empty() && g_config.osd_preset_next_key.empty());
+    CHECK(g_config.blackout_key.empty() && g_config.oled_care_key.empty());
     CHECK(SectionFields(local_path, "LimiterHotkeys").empty());
     Config_SetLimiterEnabled(false);
     CHECK(!g_config.limiter_enabled && Config_LimiterSuspendGeneration() == 1);

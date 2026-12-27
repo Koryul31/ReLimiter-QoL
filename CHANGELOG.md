@@ -4,6 +4,7 @@
 
 - Added **Limiter Hotkeys** in the ReShade settings panel with configurable shortcuts, editable FPS presets, cycling, FPS steps and optional notifications.
 - Added session-level suspension of ReLimiter's FPS cap using its existing bypass. The selected target remains available for resume.
+- Both the limiter and OSD shortcuts start unassigned in a fresh configuration. Existing saved bindings are retained.
 
 ## 4.1.18
 

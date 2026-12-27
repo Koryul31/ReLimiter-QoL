@@ -550,7 +550,7 @@ static void ReadConfigFile(HMODULE hModule) {
     g_config.osd_x                   = static_cast<float>(ReadINIDouble(S, "osd_x", 0.005, P));
     g_config.osd_y                   = static_cast<float>(ReadINIDouble(S, "osd_y", 0.005, P));
     g_config.osd_opacity             = static_cast<float>(ReadINIDouble(S, "osd_opacity", 0.6, P));
-    g_config.osd_toggle_key          = ReadINIString(S, "osd_toggle_key", "PageUp", P);
+    g_config.osd_toggle_key          = ReadINIString(S, "osd_toggle_key", "", P);
     g_config.osd_position_cycle_key = ReadINIString(S, "osd_position_cycle_key", "", P);
     g_config.osd_preset_prev_key     = ReadINIString(S, "osd_preset_prev_key", "", P);
     g_config.osd_preset_next_key     = ReadINIString(S, "osd_preset_next_key", "", P);
