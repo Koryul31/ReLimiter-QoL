@@ -122,7 +122,6 @@ void CheckLimitAndRestore() {
     CHECK(Apply(settings, Action::Increase, state, 155).target_fps == 160);
     CHECK(Apply(settings, Action::Decrease, state, 155).target_fps == 150);
     CHECK(Apply(settings, Action::Increase, state).target_fps == 65);
-    CHECK(Apply(settings, Action::Decrease, {false, 2, -1}).target_fps == kMinFps);
     CHECK(Apply(settings, Action::Increase, {true, 999, -1}).target_fps == kMaxFps);
     CHECK(StepTarget(0, (std::numeric_limits<int>::max)(), 10, -1) == kMaxFps);
     CHECK(StepTarget(31, 0, 0, 1) == 32);
@@ -139,6 +138,30 @@ void CheckLimitAndRestore() {
     CHECK(state.target_fps == 120);
 }
 
+void CheckZeroFps() {
+    Settings settings;
+    settings.preset_count = 2;
+    settings.presets[0] = {"Off", 0};
+    settings.presets[1] = {"Play", 60};
+
+    const State off = Apply(settings, Action::Decrease, {true, 1, -1});
+    CHECK(!off.enabled && off.target_fps_off && off.target_fps == 1);
+    CHECK(Apply(settings, Action::Decrease, off).target_fps_off);
+    CHECK(Apply(settings, Action::Disable, off).target_fps_off);
+    const State stepped = Apply(settings, Action::Increase, off);
+    CHECK(stepped.enabled && !stepped.target_fps_off && stepped.target_fps == settings.step);
+    const State restored = Apply(settings, Action::Toggle, off);
+    CHECK(restored.enabled && !restored.target_fps_off && restored.target_fps == 1);
+    const State vrr = Apply(settings, Action::Vrr, off);
+    CHECK(vrr.enabled && !vrr.target_fps_off && vrr.target_fps == 0);
+
+    const State off_preset = Apply(settings, Action::Next, vrr);
+    CHECK(!off_preset.enabled && off_preset.target_fps_off && off_preset.current_preset == 0);
+    const State play_preset = Apply(settings, Action::Next, off_preset);
+    CHECK(play_preset.enabled && !play_preset.target_fps_off && play_preset.target_fps == 60);
+    CHECK(ResolveAction(settings, kActionCount, play_preset, 0).target_fps_off);
+}
+
 }  // namespace
 
 int main() {
@@ -146,4 +169,5 @@ int main() {
     CheckConflicts();
     CheckCycling();
     CheckLimitAndRestore();
+    CheckZeroFps();
 }

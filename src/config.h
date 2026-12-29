@@ -24,7 +24,8 @@ struct Config {
     bool developer_settings = false;
     // Core
     int target_fps = 0;                     // 0 = VRR Cap (automatic: the display's VRR cap, floor(Hz - Hz^2/3600), set when the display is detected and when it changes; on a fixed refresh the refresh itself) | 1-1000 a custom cap
-    bool limiter_enabled = true;           // session only
+    bool target_fps_off = false;           // persistent zero-FPS selection; target_fps is the cap to restore
+    bool limiter_enabled = true;           // runtime state (also supports session-only suspension)
     limiter_hotkeys::Settings limiter_hotkeys;
     std::string enforcement_marker = "SimulationStart";
 

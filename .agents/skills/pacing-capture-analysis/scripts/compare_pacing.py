@@ -76,7 +76,7 @@ PIPELINE_EVENT = "pipeline_change"
 # first launch of the build writes. A plan written for an older build may name keys that no longer exist: the reader
 # keeps it so its captures stay analysable, the writers refuse it.
 INI_KEYS = frozenset({
-    "target_fps", "background_fps", "fg_off_fps", "vsync_mode", "enforcement_marker", "initial_wake_guard_us",
+    "target_fps", "target_fps_off", "background_fps", "fg_off_fps", "vsync_mode", "enforcement_marker", "initial_wake_guard_us",
     "window_mode", "fake_fullscreen", "selected_monitor", "focus_lock", "oled_care_key", "oled_care_all_monitors",
     "oled_care_idle_minutes", "osd_enabled", "osd_x", "osd_y", "osd_opacity", "osd_scale", "osd_drop_shadow",
     "osd_text_brightness", "ui_theme", "osd_toggle_key", "osd_position_cycle_key", "shared_presets", "osd_preset_prev_key",

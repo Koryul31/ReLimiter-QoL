@@ -2672,9 +2672,50 @@ void TestLimiterHotkeysRoundTripAndSuspend() {
     CHECK(OwnerShutdown());
 }
 
+void TestZeroFpsSuspendsAndPersists() {
+    Reset(false, false, {{"target_fps", "60"}, {"background_fps", "30"}, {"fg_off_fps", "40"}});
+    char error[80]{};
+    CHECK(Config_SetLiveKey("target_fps", "0", error, sizeof(error)));
+    CHECK(!g_config.limiter_enabled && g_config.target_fps_off && g_config.target_fps == 60);
+    CHECK(Config_LimiterSuspendGeneration() == 1);
+    CHECK(PacingPipeline_GetConfig().test_mode == PacingTestMode::ReflexOnly);
+    CHECK(g_background_fps.load() == 30 && g_fg_off_fps.load() == 40);
+    g_config.limiter_hotkeys.presets[0].fps = 0;
+    RequestSaveConfig();
+    ReleaseStart();
+    CHECK(OwnerShutdown());
+    CHECK(Value(local_path, "FrameLimiter", "target_fps") == "60");
+    CHECK(Value(local_path, "FrameLimiter", "target_fps_off") == "true");
+    CHECK(Value(local_path, "LimiterHotkeys", "preset_1_fps") == "0");
+
+    Relaunch();
+    CHECK(!g_config.limiter_enabled && g_config.target_fps_off && g_config.target_fps == 60);
+    CHECK(Config_LimiterSuspendGeneration() == 1);
+    CHECK(PacingPipeline_GetConfig().test_mode == PacingTestMode::ReflexOnly);
+    CHECK(g_config.limiter_hotkeys.presets[0].fps == 0);
+    Config_SetLimiterEnabled(true);
+    CHECK(g_config.limiter_enabled && !g_config.target_fps_off && g_config.target_fps == 60);
+    CHECK(Config_LimiterSuspendGeneration() == 2);
+    CHECK(PacingPipeline_GetConfig().test_mode == PacingTestMode::Off);
+
+    CHECK(Config_SetLiveKey("target_fps", "0", error, sizeof(error)));
+    CHECK(Config_SetLiveKey("target_fps", "60", error, sizeof(error)));
+    CHECK(g_config.limiter_enabled && !g_config.target_fps_off && g_config.target_fps == 60);
+    CHECK(Config_LimiterSuspendGeneration() == 4);
+    CHECK(Config_SetLiveKey("target_fps", "0", error, sizeof(error)));
+    CHECK(Config_SetLiveKey("target_fps", "vrr", error, sizeof(error)));
+    CHECK(g_config.limiter_enabled && !g_config.target_fps_off && g_config.target_fps == 0);
+    CHECK(Config_LimiterSuspendGeneration() == 6);
+    CHECK(PacingPipeline_GetConfig().test_mode == PacingTestMode::Off);
+    RequestSaveConfig();
+    ReleaseStart();
+    CHECK(OwnerShutdown());
+    CHECK(Value(local_path, "FrameLimiter", "target_fps_off") == "false");
+}
+
 void TestInvalidLimiterHotkeyConfig() {
     extra_seed = {
-        {local_path, "LimiterHotkeys", "preset_count", "3"},
+        {local_path, "LimiterHotkeys", "preset_count", "4"},
         {local_path, "LimiterHotkeys", "preset_1_fps", "30Hz"},
         {local_path, "LimiterHotkeys", "preset_2_fps", "1001"},
         {local_path, "LimiterHotkeys", "preset_3_fps", "120"},
@@ -2873,7 +2914,7 @@ void TestOnlyTheListedKeysAreLive() {
         CHECK(std::strstr(unknown, "not a live key") != nullptr);
         ++refused;
     }
-    CHECK(refused == 91 - 23); // every key of the section that is not a live one
+    CHECK(refused == FixtureIniKeys().size() - std::size(live_keys));
     SaveConfig();
     CHECK(SectionFields(local_path, "FrameLimiter") == before); // nothing a refused key named changed
     ReleaseStart();CHECK(OwnerShutdown());
@@ -3385,6 +3426,7 @@ int main() {
     TestIniWritesExactlyTheKeysThatExist();
     TestSharedPresetsKeepTheKeybindsInTheSharedFile();
     TestLimiterHotkeysRoundTripAndSuspend();
+    TestZeroFpsSuspendsAndPersists();
     TestInvalidLimiterHotkeyConfig();
     TestSharedDefaultPresetAppliesAtLaunch();
     TestStartupKeepsLogLevelAndDisablesCsv();

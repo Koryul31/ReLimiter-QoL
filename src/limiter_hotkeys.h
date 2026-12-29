@@ -16,11 +16,12 @@ enum class Action : int {
 inline constexpr int kActionCount = static_cast<int>(Action::Count);
 inline constexpr int kMaxPresets = 32;
 inline constexpr int kBindingCount = kActionCount + kMaxPresets;
-inline constexpr int kMinFps = 1;
+inline constexpr int kMinFps = 0;
+inline constexpr int kMinPositiveFps = 1;
 inline constexpr int kMaxFps = 1000;
 inline constexpr int kDefaultFps = 60;
 inline constexpr int kMinStep = 1;
-inline constexpr int kMaxStep = kMaxFps - kMinFps;
+inline constexpr int kMaxStep = kMaxFps - kMinPositiveFps;
 inline constexpr int kMinNotificationMs = 250;
 inline constexpr int kMaxNotificationMs = 10000;
 inline constexpr int kLegacyBindingCount = 6;
@@ -127,10 +128,13 @@ constexpr int CyclePreset(const Settings& settings, int saved_target_fps,
     return -1;
 }
 
-constexpr int StepTarget(int saved_target_fps, int resolved_vrr_fps, int step, int direction) noexcept {
-    // The overlay also starts Custom at the effective cap, or 60 before the display resolves.
-    const int64_t base = saved_target_fps > 0 ? saved_target_fps
-        : (resolved_vrr_fps >= kMinFps ? resolved_vrr_fps : kDefaultFps);
+constexpr int StepTarget(int saved_target_fps, int resolved_vrr_fps, int step, int direction,
+                         bool target_fps_off = false) noexcept {
+    // VRR steps from its effective cap, or 60 before the display resolves.
+    int64_t base = 0;
+    if (!target_fps_off)
+        base = saved_target_fps > 0 ? saved_target_fps
+            : (resolved_vrr_fps > 0 ? resolved_vrr_fps : kDefaultFps);
     const int delta = std::clamp(step, kMinStep, kMaxStep);
     const int64_t target = direction < 0 ? base - delta : base + delta;
     return static_cast<int>(std::clamp<int64_t>(target, kMinFps, kMaxFps));
@@ -140,7 +144,14 @@ struct State {
     bool enabled = true;
     int target_fps = 0;
     int current_preset = -1;
+    bool target_fps_off = false;
 };
+
+constexpr State SelectCustomTarget(const State& current, int fps, int preset = -1) noexcept {
+    const int cap = ClampFps(fps);
+    if (cap == 0) return {false, current.target_fps, preset, true};
+    return {true, cap, preset};
+}
 
 constexpr State ResolveAction(const Settings& settings, int index, const State& current,
                               int resolved_vrr_fps) noexcept {
@@ -150,28 +161,31 @@ constexpr State ResolveAction(const Settings& settings, int index, const State& 
     } else {
         switch (static_cast<Action>(index)) {
         case Action::Toggle:
-            return {!current.enabled, current.target_fps, current.current_preset};
+            if (current.enabled) return {false, current.target_fps, current.current_preset};
+            [[fallthrough]];
         case Action::Enable:
-            return {true, current.target_fps, current.current_preset};
+            return {true, current.target_fps, current.target_fps_off ? -1 : current.current_preset};
         case Action::Disable:
-            return {false, current.target_fps, current.current_preset};
+            return {false, current.target_fps, current.current_preset, current.target_fps_off};
         case Action::Vrr:
             return {true, 0, -1};
         case Action::Next:
         case Action::Previous:
-            preset = CyclePreset(settings, current.target_fps, current.current_preset,
+            // VRR does not match a zero-FPS preset; Off does.
+            preset = CyclePreset(settings, current.target_fps_off ? 0 : (current.target_fps > 0 ? current.target_fps : -1),
+                                 current.current_preset,
                                  index == static_cast<int>(Action::Next) ? 1 : -1);
             break;
         case Action::Increase:
         case Action::Decrease:
-            return {true, StepTarget(current.target_fps, resolved_vrr_fps, settings.step,
-                                    index == static_cast<int>(Action::Increase) ? 1 : -1), -1};
+            return SelectCustomTarget(current, StepTarget(current.target_fps, resolved_vrr_fps, settings.step,
+                index == static_cast<int>(Action::Increase) ? 1 : -1, current.target_fps_off));
         default:
             return current;
         }
     }
     if (preset < 0 || preset >= PresetCount(settings)) return current;
-    return {true, ClampFps(settings.presets[preset].fps), preset};
+    return SelectCustomTarget(current, settings.presets[preset].fps, preset);
 }
 
 }  // namespace limiter_hotkeys

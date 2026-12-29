@@ -107,6 +107,17 @@ static bool DrawKeybind(const char* label, std::string* binding, HotkeySlot slot
 static bool DrawLimiterHotkeys(bool editable, bool dmfg_dynamic_active);
 static void NotifyLimiterChange();
 
+static limiter_hotkeys::State LimiterSelection() noexcept {
+    return {g_config.limiter_enabled, g_config.target_fps, s_limiter_preset, g_config.target_fps_off};
+}
+
+static void ApplyLimiterSelection(const limiter_hotkeys::State& selection) {
+    if (selection.target_fps != g_config.target_fps) Config_SetTargetFps(selection.target_fps);
+    g_config.target_fps_off = selection.target_fps_off;
+    Config_SetLimiterEnabled(selection.enabled);
+    s_limiter_preset = selection.current_preset;
+}
+
 void OSD_CyclePosition() {
     const auto next = osd_position_policy::NextClockwise(g_config.osd_x, g_config.osd_y);
     g_config.osd_x = next.x;
@@ -674,19 +685,25 @@ static void DrawSettingsImpl(reshade::api::effect_runtime* runtime, bool editabl
     // Use a static so the slider value persists across frames while
     // the user is dragging or typing. Only sync from the atomic when
     // the widget is idle, preventing snap-back during interaction.
-    static int s_target_edit = g_user_target_fps.load(std::memory_order_relaxed);
+    static int s_target_edit = 0;
     static bool s_target_active = false;
-    if (!s_target_active)
-        s_target_edit = g_user_target_fps.load(std::memory_order_relaxed);
-    // The saved cap: 0 is VRR Cap (automatic: the limiter runs at the display's VRR cap, which the slider then shows),
-    // above 0 a custom cap. Both modes retain their value while suspended.
-    const auto set_cap = [&config_dirty](int saved) {
-        const bool changed = g_config.target_fps != saved;
-        Config_SetTargetFps(saved);
-        s_limiter_preset = -1;
-        if (changed) NotifyLimiterChange();
-        s_target_edit = g_user_target_fps.load(std::memory_order_relaxed);
-        config_dirty = true;
+    const auto shown_fps = [] {
+        return g_config.target_fps_off ? 0 : g_user_target_fps.load(std::memory_order_relaxed);
+    };
+    if (!s_target_active) s_target_edit = shown_fps();
+
+    const auto set_cap = [&](limiter_hotkeys::State selection) {
+        const auto previous = LimiterSelection();
+        if (!previous.enabled && !previous.target_fps_off) selection.enabled = false;
+        ApplyLimiterSelection(selection);
+        s_target_edit = shown_fps();
+        const bool saved_change = previous.target_fps != selection.target_fps ||
+            previous.target_fps_off != selection.target_fps_off;
+        config_dirty = config_dirty || saved_change;
+        if (saved_change || previous.enabled != selection.enabled) NotifyLimiterChange();
+    };
+    const auto set_custom_cap = [&](int fps) {
+        set_cap(limiter_hotkeys::SelectCustomTarget(LimiterSelection(), fps));
     };
 
     // The display's VRR cap: floor(hz - hz^2/3600)
@@ -701,12 +718,18 @@ static void DrawSettingsImpl(reshade::api::effect_runtime* runtime, bool editabl
     const bool dmfg_dynamic_active = presets.available && presets.mfg_mode_override == 4;
 
     if (dmfg_dynamic_active) ImGui::BeginDisabled();
-    const bool automatic = g_config.target_fps <= 0;
-    if (ImGui::RadioButton("VRR Cap", automatic) && !automatic) set_cap(0);
+    const bool automatic = !g_config.target_fps_off && g_config.target_fps == 0;
+    const bool custom = !g_config.target_fps_off && g_config.target_fps > 0;
+    if (ImGui::RadioButton("VRR Cap", automatic) && !automatic) set_cap({true, 0, -1});
     ImGui::SameLine();
-    // Custom starts from the cap in use, so choosing it changes nothing until the slider is moved.
-    if (ImGui::RadioButton("Custom", !automatic) && automatic) set_cap(s_target_edit >= 30 ? s_target_edit : 60);
+    if (ImGui::RadioButton("Custom", custom) && !custom) {
+        const int fps = g_config.target_fps_off ? g_user_target_fps.load(std::memory_order_relaxed) : s_target_edit;
+        set_custom_cap(fps > 0 ? fps : limiter_hotkeys::kDefaultFps);
+    }
     if (dmfg_dynamic_active) ImGui::EndDisabled();
+    ImGui::SameLine();
+    if (ImGui::RadioButton("Off (0 FPS)", g_config.target_fps_off) && !g_config.target_fps_off)
+        set_custom_cap(0);
     if (reflex_cap > 0) {
         char tip[256];
         snprintf(tip, sizeof(tip),
@@ -755,26 +778,26 @@ static void DrawSettingsImpl(reshade::api::effect_runtime* runtime, bool editabl
                 "No target set. Set via RHI, NVIDIA App, or Profile Inspector.");
     } else {
         // VRR Cap shows the cap it runs at; until the display is detected, and on a fixed refresh, there is no number.
-        if (g_config.target_fps <= 0 && !s_target_active)
+        if (automatic && !s_target_active)
             snprintf(slider_fmt, sizeof(slider_fmt), s_target_edit > 0 ? "%%d (VRR)" : "Auto");
         else
             snprintf(slider_fmt, sizeof(slider_fmt), "%%d");
         ImGui::SliderInt("Target FPS", &s_target_edit, limiter_hotkeys::kMinFps, 360, slider_fmt);
         s_target_active = ImGui::IsItemActive();
-        if (ImGui::IsItemDeactivatedAfterEdit()) set_cap(s_target_edit < 30 ? 30 : s_target_edit);
+        if (ImGui::IsItemDeactivatedAfterEdit()) set_custom_cap(s_target_edit);
     }
     if (dmfg_dynamic_active)
         HelpTip("Dynamic MFG is active. The FPS target is controlled by the driver profile. "
                 "Set it via RHI, NVIDIA App, or Profile Inspector before launching the game.");
     else
-        HelpTip("The FPS the limiter targets. Moving the slider sets a custom cap. Minimum is 30.");
+        HelpTip("Moving the slider sets a custom cap. 0 FPS turns ReLimiter off.");
 
     if (!dmfg_dynamic_active) {
         for (int p : {30, 60, 120, 240}) {
             ImGui::SameLine();
             char label[8];
             snprintf(label, sizeof(label), "%d", p);
-            if (ImGui::Button(label)) set_cap(p);
+            if (ImGui::Button(label)) set_custom_cap(p);
         }
     }
 
@@ -2309,6 +2332,8 @@ static bool DrawLimiterHotkeys(bool editable, bool dmfg_dynamic_active) {
     bool changed = false;
     bool enabled = g_config.limiter_enabled;
     if (ImGui::Checkbox("FPS Limiter Enabled", &enabled)) {
+        changed = g_config.target_fps_off && enabled;
+        if (changed) s_limiter_preset = -1;
         Config_SetLimiterEnabled(enabled);
         NotifyLimiterChange();
     }
@@ -2387,13 +2412,13 @@ static bool DrawLimiterHotkeys(bool editable, bool dmfg_dynamic_active) {
 
             ImGui::BeginDisabled(dmfg_dynamic_active);
             if (ImGui::Button("Apply")) {
-                const bool target_changed = g_config.target_fps != preset.fps;
-                const bool was_enabled = g_config.limiter_enabled;
-                changed = changed || target_changed || !was_enabled;
-                Config_SetTargetFps(preset.fps);
-                Config_SetLimiterEnabled(true);
-                s_limiter_preset = i;
-                if (target_changed || !was_enabled) NotifyLimiterChange();
+                const State previous = LimiterSelection();
+                const State next = SelectCustomTarget(previous, preset.fps, i);
+                ApplyLimiterSelection(next);
+                const bool selection_changed = previous.target_fps != next.target_fps ||
+                    previous.target_fps_off != next.target_fps_off;
+                changed = changed || selection_changed;
+                if (selection_changed || previous.enabled != next.enabled) NotifyLimiterChange();
             }
             ImGui::EndDisabled();
             ImGui::SameLine();
@@ -2475,23 +2500,19 @@ static void ApplyLimiterHotkeys() {
     if (!Hotkeys_HasLimiterPending()) return;
     using namespace limiter_hotkeys;
     const bool focused = Hotkeys_GameFocused();
-    const int original_fps = g_config.target_fps;
-    const bool originally_enabled = g_config.limiter_enabled;
+    const State previous = LimiterSelection();
     for (int index = Hotkeys_TakeLimiter(focused); index >= 0; index = Hotkeys_TakeLimiter(focused)) {
         if (index >= static_cast<int>(Action::Vrr)) {
             const auto presets = DLSSPresets_Get();
             if (presets.available && presets.mfg_mode_override == 4) continue;
         }
-        const State next = ResolveAction(g_config.limiter_hotkeys, index,
-            {g_config.limiter_enabled, g_config.target_fps, s_limiter_preset},
-            g_user_target_fps.load(std::memory_order_relaxed));
-        if (next.target_fps != g_config.target_fps)
-            Config_SetTargetFps(next.target_fps);
-        Config_SetLimiterEnabled(next.enabled);
-        s_limiter_preset = next.current_preset;
+        ApplyLimiterSelection(ResolveAction(g_config.limiter_hotkeys, index, LimiterSelection(),
+            g_user_target_fps.load(std::memory_order_relaxed)));
     }
-    if (original_fps != g_config.target_fps) RequestSaveConfig();
-    if (originally_enabled != g_config.limiter_enabled || original_fps != g_config.target_fps)
+    const bool selection_changed = previous.target_fps != g_config.target_fps ||
+        previous.target_fps_off != g_config.target_fps_off;
+    if (selection_changed) RequestSaveConfig();
+    if (selection_changed || previous.enabled != g_config.limiter_enabled)
         NotifyLimiterChange();
 }
 

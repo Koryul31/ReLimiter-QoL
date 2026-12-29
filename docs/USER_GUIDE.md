@@ -81,9 +81,12 @@ Use the FPS limiter to keep your frame rate within your monitor's VRR range or t
 | Mode | What it does |
 |------|--------------|
 | **VRR Cap** | The default. Keeps the cap just below the display's refresh rate and follows the display if it changes. For example, a 165 Hz display uses 157 FPS. On a display without variable refresh the cap is the refresh rate. |
-| **Custom** | Lets you choose a target from 1–360 FPS using the slider, with quick-set buttons for 30, 60, 120 and 240 FPS. Moving the slider while **VRR Cap** is selected switches to **Custom**. |
+| **Custom** | Lets you choose a target from 1–360 FPS using the slider, with quick-set buttons for 30, 60, 120 and 240 FPS. Moving the slider to a positive FPS selects **Custom**. |
+| **Off (0 FPS)** | Disables all of ReLimiter's FPS caps and saves the selection for the next launch. |
 
-The **FPS Limiter Enabled** checkbox in **Limiter Hotkeys** suspends or restores the cap for the current session. An INI with `target_fps=0` selects **VRR Cap**.
+Choose **Off (0 FPS)** or move the **Target FPS** slider to **0** to disable ReLimiter's FPS cap, including its background and FG-off caps. The choice is saved for the next launch. Select a positive cap or **VRR Cap** to resume, or enable the limiter from **Limiter Hotkeys** to restore the previous cap.
+
+The **FPS Limiter Enabled** checkbox in **Limiter Hotkeys** can also suspend the cap for the current session. An existing INI with `target_fps=0` and no `target_fps_off` setting still selects **VRR Cap**.
 
 Choose a target your game can sustain in the scenes you play. Avoid running several frame limiters at once unless you have a specific reason to do so.
 
@@ -95,8 +98,8 @@ In a 32-bit game on a VRR display, a target below the display's VRR range is pac
 
 Open **Limiter Hotkeys** in ReLimiter's settings panel. Choose **Bind** beside an action, then press a function key, a number pad key, or another key with optional Ctrl, Shift and Alt. Use **Escape** to cancel and **Clear** to remove a binding. All new bindings start unassigned. The panel flags duplicates with ReLimiter's other bindings and skips duplicates loaded from the INI.
 
-- **Toggle**, **Enable** and **Disable FPS Limiter** control ReLimiter's cap. Disable also suspends Background FPS and FG-Off Cap. Enable restores the selected mode and target. The game and driver keep their own settings. ReLimiter starts enabled when the game is relaunched.
-- **Enable VRR Cap**, **Increase FPS**, **Decrease FPS** and preset actions select a target and enable the limiter. Custom values accept whole numbers from 1 to 1000 FPS. A step from VRR uses the resolved cap or 60 FPS if the display's cap is unavailable.
+- **Toggle**, **Enable** and **Disable FPS Limiter** control ReLimiter's cap. Disable also suspends Background FPS and FG-Off Cap. Enable restores the selected mode and target. A session-only suspension resets when the game is relaunched.
+- **Enable VRR Cap** selects the automatic cap. **Increase FPS**, **Decrease FPS** and preset actions select whole numbers from 0 to 1000 FPS. Selecting 0 turns the limiter off. A step from VRR uses the resolved cap or 60 FPS if the display's cap is unavailable.
 - **FPS Presets** starts with eight entries at 15, 30, 40, 60, 80, 100, 120, and 240 FPS. Add, rename, edit, move or remove entries using the controls under each preset, or restore the defaults. Assign a shortcut to any preset or use **Apply** in the panel.
 - **Next** and **Previous** wrap around the included presets in list order. Excluded presets still respond to their own shortcuts and can serve as a starting position after direct selection. With no included presets the cycle has no effect. With one included preset both directions select it. From VRR or an unmatched custom value, Next starts at the first included preset and Previous at the last. For equal FPS values, an applied preset keeps its own position, while a manually selected value starts at the first included match.
 
@@ -606,7 +609,8 @@ Most settings can be changed through the overlay. For manual changes, close the 
 
 | Key | Default | Values / purpose |
 |-----|---------|------------------|
-| `target_fps` | 0 | 0 is VRR Cap: the cap follows the display's VRR cap. 1–1000 FPS is a custom cap. |
+| `target_fps` | 0 | Previous or active cap. 0 selects VRR Cap and 1–1000 selects a custom cap. |
+| `target_fps_off` | false | Set to true to start with ReLimiter's FPS cap disabled. |
 | `pacing_preference` | balanced | **Pacing preference** (64-bit DirectX 12): `latency` (**Lower latency**), `balanced` or `smooth` (**Smoother**). Any other value loads as `balanced`. |
 | `advanced_settings` | false | Show advanced user controls |
 | `developer_settings` | false | INI-only. Shows the developer settings in the Advanced section; see [Developer Settings](#developer-settings). |

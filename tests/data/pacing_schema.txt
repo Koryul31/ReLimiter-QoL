@@ -534,6 +534,7 @@ flip_ready 3 after
 
 # The 88 keys of the [FrameLimiter] section (retired keys are not listed: the build neither reads nor writes them).
 config_key target_fps
+config_key target_fps_off
 config_key background_fps
 config_key fg_off_fps
 config_key vsync_mode

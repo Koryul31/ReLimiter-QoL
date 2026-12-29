@@ -186,7 +186,7 @@ static limiter_hotkeys::Settings ReadLimiterHotkeys(const char* path) {
     for (int i = 0; i < std::min(count, kMaxPresets); ++i) {
         char key[32];
         snprintf(key, sizeof(key), "preset_%d_fps", i + 1);
-        const int fps = ReadLimiterInt(key, 0, path);
+        const int fps = ReadLimiterInt(key, -1, path);
         if (fps < kMinFps || fps > kMaxFps) continue;
         Preset& preset = settings.presets[settings.preset_count++];
         preset.fps = fps;
@@ -318,7 +318,7 @@ static void ValidateEnum(std::string& val, const char* const* allowed, int count
 void ValidateConfig() {
     // ── Core ──
     if (g_config.target_fps != 0)
-        g_config.target_fps = Clamp(g_config.target_fps, limiter_hotkeys::kMinFps, limiter_hotkeys::kMaxFps);
+        g_config.target_fps = Clamp(g_config.target_fps, limiter_hotkeys::kMinPositiveFps, limiter_hotkeys::kMaxFps);
 
     static const char* enforce_markers[] = {"SimulationStart", "RenderSubmitStart", "Present"};
     ValidateEnum(g_config.enforcement_marker, enforce_markers, 3, "SimulationStart");
@@ -350,11 +350,11 @@ void ValidateConfig() {
 
     // ── Background FPS ──
     if (g_config.background_fps != 0)
-        g_config.background_fps = Clamp(g_config.background_fps, limiter_hotkeys::kMinFps, 60);
+        g_config.background_fps = Clamp(g_config.background_fps, limiter_hotkeys::kMinPositiveFps, 60);
 
     // ── FG-Off FPS ──
     if (g_config.fg_off_fps != 0)
-        g_config.fg_off_fps = Clamp(g_config.fg_off_fps, limiter_hotkeys::kMinFps, 360);
+        g_config.fg_off_fps = Clamp(g_config.fg_off_fps, limiter_hotkeys::kMinPositiveFps, 360);
 
     // ── VSync ──
     static const char* vsync_modes[] = {"game", "off", "on"};
@@ -544,6 +544,7 @@ static void ReadConfigFile(HMODULE hModule) {
     s_saved_limiter_hotkeys = g_config.limiter_hotkeys;
     s_limiter_image_known = true;
     g_config.target_fps              = ReadINIInt(S, "target_fps", 0, P);
+    g_config.target_fps_off          = ReadINIBool(S, "target_fps_off", false, P);
     g_config.enforcement_marker      = ReadINIString(S, "enforcement_marker", "SimulationStart", P);
     g_config.initial_wake_guard_us   = ReadINIDouble(S, "initial_wake_guard_us", 800.0, P);
     g_config.osd_enabled             = ReadINIBool(S, "osd_enabled", false, P);
@@ -698,8 +699,6 @@ void LoadConfig(HMODULE hModule) {
         s_save_stopping = false;
     }
     ReadConfigFile(hModule);
-    g_config.limiter_enabled = true;
-    s_limiter_suspend_generation.store(0, std::memory_order_relaxed);
     const char* S = "FrameLimiter";
     const char* P = s_ini_path;
     if (!*P) {
@@ -711,6 +710,8 @@ void LoadConfig(HMODULE hModule) {
         s_shared_presets_path[0] = '\0';
         s_first_launch = true;
     }
+    g_config.limiter_enabled = !g_config.target_fps_off;
+    s_limiter_suspend_generation.store(g_config.limiter_enabled ? 0u : 1u, std::memory_order_relaxed);
 #ifndef _WIN64
     g_config.dlss_info_hooks = false; // NGX/DLSS doesn't exist on 32-bit
 #endif
@@ -768,6 +769,7 @@ static void WriteConfigSnapshot(const ConfigSaveSnapshot& snapshot) {
 
     // ── Core ──
     WriteINIInt(S, "target_fps", config.target_fps, P);
+    WriteINIBool(S, "target_fps_off", config.target_fps_off, P);
     WriteINIInt(S, "background_fps", config.background_fps, P);
     WriteINIInt(S, "fg_off_fps", config.fg_off_fps, P);
     WriteINIString(S, "vsync_mode", config.vsync_mode.c_str(), P);
@@ -1139,6 +1141,7 @@ PacingLowCapWait Config_CaptureLowCapWait(const std::atomic<int>* setting, int f
 }
 
 void Config_SetLimiterEnabled(bool enabled) {
+    if (enabled) g_config.target_fps_off = false;
     if (g_config.limiter_enabled == enabled) return;
     g_config.limiter_enabled = enabled;
     // The downstream FG clock can discard a residual grid interval before the
@@ -1246,6 +1249,14 @@ bool ParseDouble(const char* text, double* value) {
     *value = parsed;
     return true;
 }
+bool SetTargetFps(const char* text) {
+    int fps = 0;
+    const bool vrr = _stricmp(text, "vrr") == 0;
+    if (!vrr && !ParseInt(text, &fps)) return false;
+    g_config.target_fps_off = !vrr && fps == 0;
+    if (!g_config.target_fps_off) g_config.target_fps = fps;
+    return true;
+}
 template <bool Config::*Field> bool SetBool(const char* text) { return ParseBool(text, &(g_config.*Field)); }
 template <int Config::*Field> bool SetInt(const char* text) { return ParseInt(text, &(g_config.*Field)); }
 template <double Config::*Field> bool SetDouble(const char* text) { return ParseDouble(text, &(g_config.*Field)); }
@@ -1260,7 +1271,7 @@ struct Key {
     Publish publish;
 };
 constexpr Key kKeys[] = {
-    {"target_fps", &SetInt<&Config::target_fps>, Publish::TargetFps},
+    {"target_fps", &SetTargetFps, Publish::TargetFps},
     {"background_fps", &SetInt<&Config::background_fps>, Publish::BackgroundFps},
     {"fg_off_fps", &SetInt<&Config::fg_off_fps>, Publish::FgOffFps},
     {"pacing_preference", &SetEnum<PacingPreference, &Config::pacing_preference, PacingPreference_FromText>,
@@ -1332,7 +1343,10 @@ bool Config_SetLiveKey(const char* key, const char* value, char* error, size_t e
         case live_key::Publish::Pipeline:
             break;
     }
-    Config_ApplyPacingPipeline();
+    if (entry->publish == live_key::Publish::TargetFps && g_config.limiter_enabled == g_config.target_fps_off)
+        Config_SetLimiterEnabled(!g_config.target_fps_off);
+    else
+        Config_ApplyPacingPipeline();
     LOG_INFO("Control: %s=%s", key, value);
     if (error && error_size) error[0] = '\0';
     return true;
