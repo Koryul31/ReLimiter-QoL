@@ -1,4 +1,4 @@
-# relimiter enhanced
+# Relimiter QoL
 
 this unofficial fork of [relimiter v4.1.18](https://github.com/RankFTW/ReLimiter/releases/tag/v4.1.18) is just a working prototype for a feature proposal. it shows how the idea works so rankftw can decide if it fits and, if it does, implement it his own way. the original relimiter remains the main project.
 
