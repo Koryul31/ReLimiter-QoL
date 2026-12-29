@@ -16,3 +16,20 @@ user_hang/
 tools/testbed/
 
 dist/
+# local settings, captures and build artifacts
+/.tools/
+/Artifacts/
+/Verification/
+/Proposal-Review/
+/.env
+/.env.local
+relimiter.ini
+ReShade.ini
+relimiter_control*.txt
+relimiter_pacing_*.csv
+*.log
+*.crumb
+*.addon32
+*.addon64
+*.pdb
+*.zip
