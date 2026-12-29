@@ -16,6 +16,29 @@ open **relimiter**, then **limiter hotkeys** in reshade. use **bind** next to an
 
 existing ini files with `target_fps=0` still select vrr cap unless `target_fps_off=true` is set. for installation and the rest of relimiter's controls, see the [upstream readme](https://github.com/RankFTW/ReLimiter#readme).
 
+## screenshots
+
+<details>
+<summary>limiter hotkeys with example bindings</summary>
+
+[![limiter hotkeys with example bindings](docs/images/limiter-hotkeys.png)](docs/images/limiter-hotkeys.png)
+
+</details>
+
+<details>
+<summary>editable fps presets with individual shortcuts</summary>
+
+[![editable fps presets with individual shortcuts](docs/images/fps-presets.png)](docs/images/fps-presets.png)
+
+</details>
+
+<details>
+<summary>off selected at 0 fps</summary>
+
+[![off selected at 0 fps](docs/images/limiter-off.png)](docs/images/limiter-off.png)
+
+</details>
+
 ## building from source
 
 use visual studio 2022 with the c++ desktop workload, a windows sdk and cmake 3.20 or newer.
