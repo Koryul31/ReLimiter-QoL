@@ -82,7 +82,7 @@ extern std::atomic<int> g_user_target_fps;
 // Background FPS cap (default 15, 0 = no limit)
 extern std::atomic<int> g_background_fps;
 
-// FG-Off FPS cap (0 = disabled, 30-360 = cap when FG not presenting)
+// FG-Off FPS cap (0 = disabled, 1-360 = cap when FG not presenting)
 extern std::atomic<int> g_fg_off_fps;
 
 // Valid contiguous enforcement cadence, NOT displayed frame time. Invalid
@@ -140,6 +140,7 @@ struct SchedulerUnifiedReservation {
     int64_t target_qpc = 0;       // UnifiedPacer_TargetTicks(T): wait to this when > the clock
     int64_t interval_ticks = 0;   // I(n) in ticks (UnifiedStart::interval_ticks): the hard limit's deadline and staleness
     uint32_t flags = 0;
+    PacingLowCapWait low_cap{};
 };
 enum class SchedulerUnifiedReserve : uint8_t {
     Reserved,  // wait (limit, then the start wait) and publish with Scheduler_UnifiedPublishSleep
@@ -149,7 +150,7 @@ enum class SchedulerUnifiedReserve : uint8_t {
     Inactive,  // not a unified frame (no plan can be made): forward the Sleep untouched
 };
 // Sleep hook, presenting device, caller does NOT hold the owner: takes the owner
-// without waiting. Reserved fills *out. Busy fills only out->target_qpc, with the law's start estimate
+// without waiting. Reserved fills *out. Busy supplies the start estimate and a low-cap guard when applicable
 // for the next frame (UnifiedPacer::StartEstimate, published by the owner): the frame is not expected
 // to start before it, so it is how long the hook may wait for the owner without holding the frame.
 SchedulerUnifiedReserve Scheduler_UnifiedReserve(int64_t arrival_qpc, SchedulerUnifiedReservation* out) noexcept;

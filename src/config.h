@@ -2,6 +2,7 @@
 
 #include "pacing_resolver.h"
 #include "limiter_hotkeys.h"
+#include "pacing_sleep.h"
 
 #include <Windows.h>
 #include <atomic>
@@ -22,7 +23,7 @@ struct Config {
     // below marked developer). Normal users never need them.
     bool developer_settings = false;
     // Core
-    int target_fps = 0;                     // 0 = VRR Cap (automatic: the display's VRR cap, floor(Hz - Hz^2/3600), set when the display is detected and when it changes; on a fixed refresh the refresh itself) | 30-1000 a custom cap
+    int target_fps = 0;                     // 0 = VRR Cap (automatic: the display's VRR cap, floor(Hz - Hz^2/3600), set when the display is detected and when it changes; on a fixed refresh the refresh itself) | 1-1000 a custom cap
     bool limiter_enabled = true;           // session only
     limiter_hotkeys::Settings limiter_hotkeys;
     std::string enforcement_marker = "SimulationStart";
@@ -72,7 +73,7 @@ struct Config {
     int background_fps = 30;
 
     // FG-Off FPS Cap — cap applied when Frame Generation disables (menus, pauses)
-    int fg_off_fps = 0;                 // 0 = disabled, 30-360 = cap when FG not presenting
+    int fg_off_fps = 0;                 // 0 = disabled, 1-360 = cap when FG not presenting
 
     // VSync Override
     std::string vsync_mode = "game";        // game | off | on
@@ -318,6 +319,8 @@ void Config_SetTargetFps(int saved_fps) noexcept;
 void Config_SetLimiterEnabled(bool enabled);
 // Low bit is set while manually suspended. The sequence changes on each toggle.
 uint32_t Config_LimiterSuspendGeneration() noexcept;
+PacingLowCapWait Config_CaptureLowCapWait(const std::atomic<int>* setting, int fps,
+                                        double nominal_interval_us) noexcept;
 
 // Apply the pacing pipeline fields (gpu_present_gate_probes, gpu_queue_probe and its source, margin end and stamps,
 // unified_hold_share, unified_queue_law, unified_queue_rank, unified_queue_need_frames, unified_queue_allow_us,

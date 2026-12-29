@@ -318,7 +318,7 @@ static void ValidateEnum(std::string& val, const char* const* allowed, int count
 void ValidateConfig() {
     // ── Core ──
     if (g_config.target_fps != 0)
-        g_config.target_fps = Clamp(g_config.target_fps, 30, 1000);
+        g_config.target_fps = Clamp(g_config.target_fps, limiter_hotkeys::kMinFps, limiter_hotkeys::kMaxFps);
 
     static const char* enforce_markers[] = {"SimulationStart", "RenderSubmitStart", "Present"};
     ValidateEnum(g_config.enforcement_marker, enforce_markers, 3, "SimulationStart");
@@ -350,11 +350,11 @@ void ValidateConfig() {
 
     // ── Background FPS ──
     if (g_config.background_fps != 0)
-        g_config.background_fps = Clamp(g_config.background_fps, 20, 60);
+        g_config.background_fps = Clamp(g_config.background_fps, limiter_hotkeys::kMinFps, 60);
 
     // ── FG-Off FPS ──
     if (g_config.fg_off_fps != 0)
-        g_config.fg_off_fps = Clamp(g_config.fg_off_fps, 30, 360);
+        g_config.fg_off_fps = Clamp(g_config.fg_off_fps, limiter_hotkeys::kMinFps, 360);
 
     // ── VSync ──
     static const char* vsync_modes[] = {"game", "off", "on"};
@@ -1130,6 +1130,12 @@ void Config_SetTargetFps(int saved_fps) noexcept {
 
 uint32_t Config_LimiterSuspendGeneration() noexcept {
     return s_limiter_suspend_generation.load(std::memory_order_acquire);
+}
+
+PacingLowCapWait Config_CaptureLowCapWait(const std::atomic<int>* setting, int fps,
+                                        double nominal_interval_us) noexcept {
+    return {setting, &s_limiter_suspend_generation, fps, Config_LimiterSuspendGeneration(),
+            PacingWaitLimitUs(fps, nominal_interval_us)};
 }
 
 void Config_SetLimiterEnabled(bool enabled) {

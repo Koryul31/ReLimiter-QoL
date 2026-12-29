@@ -1,5 +1,7 @@
 #pragma once
 
+#include "pacing_sleep.h"
+
 // Unified pacer (developer unified owner): the pure law. One start
 // target per real frame from the frame's own origin, an interval built from the
 // cap, the VRR ceiling, the game's limit, the idle cap and the GPU's service
@@ -174,6 +176,8 @@ struct UnifiedIntervalTerms {
     double game_us = 0.0;
     double idle_us = 0.0;
     bool idle = false;
+    int low_cap_fps = 0;
+    uint32_t low_cap_generation = 0;
 };
 
 // I = max(I_idle > 0 ? I_idle : I_cap, I_vrr, I_game, I_gpu) without I_gpu
@@ -200,6 +204,8 @@ struct UnifiedStart {
     uint32_t token = 0;            // nonzero for a stored reservation; 0 on the marker-site path
     uint64_t grid_index = 0;
     uint32_t controller_generation = 0;
+    int low_cap_fps = 0;
+    uint32_t low_cap_generation = 0;
     uint64_t lifecycle_base = 0;   // the law's lifecycle base when planned
     int64_t arrival_qpc = 0;       // A(n)
     UnifiedTime target{};          // T(n); {arrival, 0} with no origin
@@ -299,6 +305,7 @@ struct UnifiedLimitInput {
     uint64_t lifecycle_base = 0;
     int64_t target_qpc = 0;        // T(n), whole ticks: the start wait already ran to it
     int64_t interval_ticks = 0;    // I(n), UnifiedStart::interval_ticks
+    const PacingLowCapWait* low_cap = nullptr;
 };
 
 struct UnifiedLimitResult {

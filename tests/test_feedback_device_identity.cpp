@@ -903,6 +903,8 @@ public:
     unsigned limit_waits = 0;
     int64_t longest_start_wait = 0;
     bool start_wait_fails = false;
+    std::atomic<int>* cap_change_on_start = nullptr;
+    std::atomic<uint32_t>* off_on_during_start = nullptr;
     std::vector<int64_t> owner_releases; // the scheduler owner's releases, in order of time
     size_t next_owner_release = 0;
     unsigned owner_waits = 0;
@@ -932,6 +934,11 @@ public:
         ++start_waits;
         if (target_qpc - now > longest_start_wait) longest_start_wait = target_qpc - now;
         Advance(start_wait_fails ? now + 100 : target_qpc); // a failure returns early
+        if (cap_change_on_start) cap_change_on_start->store(60);
+        if (off_on_during_start) {
+            off_on_during_start->fetch_add(1);
+            off_on_during_start->fetch_add(1);
+        }
     }
     // True at the owner's next release before the target, else at the target as StartWait.
     bool OwnerWait(int64_t target_qpc) noexcept override {
@@ -1101,6 +1108,27 @@ void TestUnifiedSleepHook() {
         (void)env;
         return scripted;
     };
+    // Stop a pending 1 FPS reservation between chunks on a cap change or OFF/ON,
+    // and allow a subsequent 60 FPS wait to run with the original behavior.
+    for (bool toggle : {false, true}) {
+        ScriptedSleepEnv env;
+        std::atomic<int> cap{1};
+        std::atomic<uint32_t> generation{0};
+        auto reserved = scripted_reservation(env, 7, env.now + 2 * env.kFrequency, 2 * env.kFrequency);
+        reserved.low_cap = {&cap, &generation, 1, 0, 2'000'000.0};
+        if (toggle) env.off_on_during_start = &generation;
+        else env.cap_change_on_start = &cap;
+        const auto result = UnifiedSleepWait(env, reserved, false);
+        CHECK(result.outcome == UnifiedSleepOutcome::Failed);
+        CHECK(env.start_waits == 1 && env.limit_waits == 0 && !reserved.low_cap.Current());
+        CHECK(env.longest_start_wait == env.kFrequency / 4 && env.now < reserved.target_qpc);
+
+        env.off_on_during_start = nullptr;
+        env.cap_change_on_start = nullptr;
+        auto normal = scripted_reservation(env, 1, env.now + env.kFrequency / 60, env.kFrequency / 60);
+        const auto resumed = UnifiedSleepWait(env, normal, false);
+        CHECK(resumed.outcome == UnifiedSleepOutcome::Completed && env.now == normal.target_qpc);
+    }
     // An early arrival whose completions land BEFORE T: 4 frames outstanding at the arrival
     // (grid 10, ready 5), frames up to 8 complete 2 ms in, T is 8 ms in. The start wait runs
     // first and ends at T; at E one frame is outstanding: no wait, no flag, R is T exactly, the

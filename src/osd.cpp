@@ -759,7 +759,7 @@ static void DrawSettingsImpl(reshade::api::effect_runtime* runtime, bool editabl
             snprintf(slider_fmt, sizeof(slider_fmt), s_target_edit > 0 ? "%%d (VRR)" : "Auto");
         else
             snprintf(slider_fmt, sizeof(slider_fmt), "%%d");
-        ImGui::SliderInt("Target FPS", &s_target_edit, 30, 360, slider_fmt);
+        ImGui::SliderInt("Target FPS", &s_target_edit, limiter_hotkeys::kMinFps, 360, slider_fmt);
         s_target_active = ImGui::IsItemActive();
         if (ImGui::IsItemDeactivatedAfterEdit()) set_cap(s_target_edit < 30 ? 30 : s_target_edit);
     }
@@ -791,7 +791,6 @@ static void DrawSettingsImpl(reshade::api::effect_runtime* runtime, bool editabl
     ImGui::SliderInt("Background FPS", &s_bg_edit, 0, 60, bg_fmt);
     s_bg_active = ImGui::IsItemActive();
     if (ImGui::IsItemDeactivatedAfterEdit()) {
-        if (s_bg_edit > 0 && s_bg_edit < 20) s_bg_edit = 20;
         g_background_fps.store(s_bg_edit, std::memory_order_relaxed);
         g_config.background_fps = s_bg_edit;
         config_dirty = true;
@@ -812,7 +811,6 @@ static void DrawSettingsImpl(reshade::api::effect_runtime* runtime, bool editabl
     ImGui::SliderInt("FG-Off Cap", &s_fgoff_edit, 0, 120, fgoff_fmt);
     s_fgoff_active = ImGui::IsItemActive();
     if (ImGui::IsItemDeactivatedAfterEdit()) {
-        if (s_fgoff_edit > 0 && s_fgoff_edit < 30) s_fgoff_edit = 30;
         g_fg_off_fps.store(s_fgoff_edit, std::memory_order_relaxed);
         g_config.fg_off_fps = s_fgoff_edit;
         config_dirty = true;

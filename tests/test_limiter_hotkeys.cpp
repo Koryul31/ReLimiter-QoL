@@ -21,7 +21,7 @@ State Apply(const Settings& settings, Action action, const State& state, int vrr
 
 void CheckDefaultsAndCapture() {
     const Settings defaults;
-    constexpr int expected[] = {30, 40, 45, 60, 75, 80, 90, 100, 120, 144, 165, 180, 200, 240};
+    constexpr int expected[] = {15, 30, 40, 60, 80, 100, 120, 240};
     CHECK(defaults.preset_count == static_cast<int>(std::size(expected)));
     for (int index = 0; index < defaults.preset_count; ++index) {
         CHECK(defaults.presets[index].fps == expected[index]);
@@ -122,7 +122,7 @@ void CheckLimitAndRestore() {
     CHECK(Apply(settings, Action::Increase, state, 155).target_fps == 160);
     CHECK(Apply(settings, Action::Decrease, state, 155).target_fps == 150);
     CHECK(Apply(settings, Action::Increase, state).target_fps == 65);
-    CHECK(Apply(settings, Action::Decrease, {false, 31, -1}).target_fps == kMinFps);
+    CHECK(Apply(settings, Action::Decrease, {false, 2, -1}).target_fps == kMinFps);
     CHECK(Apply(settings, Action::Increase, {true, 999, -1}).target_fps == kMaxFps);
     CHECK(StepTarget(0, (std::numeric_limits<int>::max)(), 10, -1) == kMaxFps);
     CHECK(StepTarget(31, 0, 0, 1) == 32);

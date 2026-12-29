@@ -1,7 +1,6 @@
 // Link production sleep.cpp and wake_guard.cpp. Only unrelated lifecycle,
 // logging, TSC conversion and hardware-spin integration are stubbed here.
-// These tests never wait, apart from one 2 ms timer wait; real timer/spin/shutdown timing needs
-// live validation.
+// Uses real Windows timer waits for the cancellation cases. The hardware spin is stubbed.
 #include "pacing_sleep.h"
 #include "sleep.h"
 #include "wake_guard.h"
@@ -11,6 +10,7 @@
 #include "logger.h"
 
 #include <cstdio>
+#include <thread>
 
 namespace {
 bool stopping = false;
@@ -80,7 +80,7 @@ int main()
     spin_calls = 0;
     QueryPerformanceCounter(&now);
     CHECK(!PreSleepWaitUntil(now.QuadPart - 1) && spin_calls == 0);              // passed
-    CHECK(!PreSleepWaitUntil(now.QuadPart + GetQPCFrequency()) && spin_calls == 0); // beyond 500 ms
+    CHECK(!PreSleepWaitUntil(now.QuadPart + us_to_qpc(kMaximumPacingWaitUs + 100000.0)) && spin_calls == 0);
     CHECK(!PreSleepWaitUntil(now.QuadPart + us_to_qpc(5000.0)) && spin_calls == 0); // needs the timer
     QueryPerformanceCounter(&now);
     CHECK(PreSleepWaitUntil(now.QuadPart + us_to_qpc(PRE_SLEEP_SPIN_LEAD_US / 2.0)) && spin_calls == 1);
@@ -105,6 +105,9 @@ int main()
     CHECK(PreSleepWaitUntilOr(now.QuadPart - 1, wake) == PreSleepWaitEnd::Failed && spin_calls == 1);
     QueryPerformanceCounter(&now);
     CHECK(PreSleepWaitUntilOr(now.QuadPart + GetQPCFrequency(), wake) == PreSleepWaitEnd::Failed);
+    CHECK(!TryOwnSleep(now.QuadPart + GetQPCFrequency()) && spin_calls == 1);
+    CHECK(PreSleepWaitUntilOr(now.QuadPart + us_to_qpc(kMaximumPacingWaitUs + 100000.0), wake) ==
+          PreSleepWaitEnd::Failed);
     ResetEvent(wake);
     QueryPerformanceCounter(&now);
     CHECK(PreSleepWaitUntilOr(now.QuadPart + us_to_qpc(3000.0), wake) == PreSleepWaitEnd::Target &&
@@ -113,6 +116,44 @@ int main()
     CHECK(PreSleepWaitUntilOr(now.QuadPart + GetQPCFrequency() / 4, wake) == PreSleepWaitEnd::Failed);
     stopping = false;
     CloseHandle(wake);
+
+    constexpr int caps[] = {1, 5, 10, 29, 30, 55, 60, 120, 240};
+    for (int fps : caps) {
+        for (int divisor = 1; divisor <= 6; ++divisor) {
+            const double nominal = 1'000'000.0 / fps * divisor;
+            const double expected = fps < 30 && nominal > 500'000.0 ? nominal : 500'000.0;
+            CHECK(PacingWaitLimitUs(fps, nominal) == expected);
+        }
+    }
+    CHECK(PacingWaitLimitUs(60, 6'000'000.0) == 500'000.0);
+    CHECK(PacingWaitLimitUs(1, 7'000'000.0) == 6'000'000.0);
+
+    // Cancel a real coarse timer when the cap moves from 1 to 60 or an OFF/ON
+    // pair changes the generation while preserving the saved cap.
+    std::atomic<int> cap{1};
+    std::atomic<uint32_t> suspension{0};
+    for (bool toggle : {false, true}) {
+        cap.store(1);
+        const PacingLowCapWait low{&cap, &suspension, 1, suspension.load(), 1'000'000.0};
+        const int spins_before = spin_calls;
+        QueryPerformanceCounter(&now);
+        const auto start = now.QuadPart;
+        std::thread change([&] {
+            Sleep(60);
+            if (toggle) {
+                suspension.fetch_add(1);
+                suspension.fetch_add(1);
+            } else {
+                cap.store(60);
+            }
+        });
+        CHECK(!TryOwnSleep(start + us_to_qpc(900'000.0), &low));
+        QueryPerformanceCounter(&now);
+        const auto elapsed = qpc_to_us(now.QuadPart - start);
+        change.join();
+        CHECK(!low.Current() && spin_calls == spins_before);
+        CHECK(elapsed >= 35'000.0 && elapsed < 800'000.0);
+    }
     CloseSleepTimer();
 
     std::printf("pacing sleep: %d failure(s)\n", failures);

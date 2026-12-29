@@ -1,4 +1,5 @@
 #include "scheduler.h"
+#include "config.h"
 #include "source_stage.h"
 #include "marker_stamps.h"
 #include "pacing_resolver.h"
@@ -322,7 +323,10 @@ public:
         QueryPerformanceCounter(&now);
         return now.QuadPart;
     }
-    bool WaitUntil(int64_t target_qpc) noexcept override { return TryOwnSleep(target_qpc); }
+    bool WaitUntil(int64_t target_qpc) noexcept override {
+        return TryOwnSleep(target_qpc, low_cap.setting ? &low_cap : nullptr);
+    }
+    PacingLowCapWait low_cap{};
 };
 
 QpcSourceClock s_clock;
@@ -397,6 +401,9 @@ std::atomic<uint64_t> s_up_mailbox{0};
 // the owner after every unified plan and reset and read by a Sleep hook that found the owner taken:
 // how long that Sleep may wait for the owner.
 std::atomic<int64_t> s_up_start_estimate{0};
+// The cap behind the last long-wait estimate, published only when its source changes.
+std::atomic<const std::atomic<int>*> s_up_low_cap_setting{nullptr};
+const std::atomic<int>* s_up_published_low_setting = nullptr; // scheduler owner
 // The owner's release, for that Sleep (Scheduler_AwaitOwner): an auto-reset event the guard's waker
 // sets when the released owner was awaited. Created once, with the unified key; never closed (a
 // release on another thread may still set it).
@@ -417,6 +424,8 @@ PacingTestMode s_up_test_mode = PacingTestMode::Off; // the effective test mode 
 bool s_up_reconcile = false;       // OnMarker reconciles the Sleep-mode tuple: the key is on, or its toggle is not applied yet
 bool s_up_idle_regime = false;     // the idle regime as OnMarker last saw it (key on)
 double s_up_idle_interval_us = 0.0; // I_idle of the newest OnMarker (0 = not idle; key on)
+int s_up_idle_fps = 0;
+const std::atomic<int>* s_up_idle_setting = nullptr;
 bool s_up_law_feed_active = false;  // owner: the probe's feed is being drained for the queue law (unified_queue_law)
 // Reflex Sleep on the presenting device: written by the Sleep hook (any
 // thread), read by the owner for placement availability.
@@ -1035,7 +1044,9 @@ static void RunDmfg(
                 if (remaining > 500.0) {
                     own_sleep_start = now_qpc;
                     wake_target = now_qpc + us_to_qpc(remaining);
-                    slept = TryOwnSleep(wake_target);
+                    const auto low_cap = PacingIsLowCap(bg_fps)
+                        ? Config_CaptureLowCapWait(&g_background_fps, bg_fps, bg_interval_us) : PacingLowCapWait{};
+                    slept = TryOwnSleep(wake_target, low_cap.setting ? &low_cap : nullptr);
                 }
             }
         }
@@ -1084,7 +1095,9 @@ static void RunDmfg(
             if (remaining > 500.0) {
                 own_sleep_start = now_qpc;
                 wake_target = now_qpc + us_to_qpc(remaining);
-                slept = TryOwnSleep(wake_target);
+                const auto low_cap = PacingIsLowCap(fg_off_cap)
+                    ? Config_CaptureLowCapWait(&g_fg_off_fps, fg_off_cap, cap_interval_us) : PacingLowCapWait{};
+                slept = TryOwnSleep(wake_target, low_cap.setting ? &low_cap : nullptr);
             }
         }
         const int64_t release = QpcNow();
@@ -1226,9 +1239,8 @@ static double VrrPeriodIdentityUs(int target_fps, int fg_divisor_raw) noexcept
     return PeriodGovernor_LfcIntervalUs(interval, LfcQuantumUs(divisor));
 }
 
-static double ComputeFixedInterval(double fg_divisor) noexcept
+static double ComputeFixedInterval(int target_fps, double fg_divisor) noexcept
 {
-    const int target_fps = g_user_target_fps.load(std::memory_order_relaxed);
     if (target_fps > 0) return (1000000.0 / static_cast<double>(target_fps)) * fg_divisor;
     // target_fps=0: pace at the refresh interval (Fixed mode shouldn't be
     // active without a limit, but handle it gracefully).
@@ -1241,6 +1253,7 @@ struct PlannedFrameInput {
     PacingSourceMarker marker = PacingSourceMarker::Unknown;
     SchedulerCadenceRegime regime = SchedulerCadenceRegime::Vrr;
     int target_fps = 0;
+    const std::atomic<int>* cap_setting = &g_user_target_fps;
     double base_interval_us = 0.0; // I_0: cap × FG divisor, before LFC
     double period_identity_us = 0.0; // raw cap, divisor and LFC; 0 = base_interval_us
     double interval_us = 0.0;      // grid interval
@@ -1266,21 +1279,29 @@ static bool DriverSleepRuns(int target_fps) noexcept
 // the raw frame generation factor N (never the ramped divisor), the VRR ceiling, the game's
 // own limit and the idle regime. Owner only. The VRR cap with the cap off is the Reflex VRR
 // cap; a fixed refresh with the cap off has no cap term (passthrough upstream).
-static UnifiedIntervalTerms BuildUnifiedTerms(PacingTimingMode mode, double idle_interval_us) noexcept
+static UnifiedIntervalTerms BuildUnifiedTerms(PacingTimingMode mode, PacingLowCapWait* low_cap) noexcept
 {
     UnifiedIntervalTerms terms{};
+    int cap_fps = s_up_idle_fps;
+    const auto* setting = s_up_idle_setting;
     const int divisor = g_resolved_fg_divisor.load(std::memory_order_relaxed);
     const double n = static_cast<double>(divisor > 0 ? divisor : 1);
     terms.idle = mode == PacingTimingMode::Idle;
     if (terms.idle) {
-        terms.idle_us = idle_interval_us;
-        terms.cap_us = idle_interval_us; // I_idle replaces I_cap
+        terms.idle_us = s_up_idle_interval_us;
+        terms.cap_us = s_up_idle_interval_us; // I_idle replaces I_cap
     } else {
-        int cap_fps = g_user_target_fps.load(std::memory_order_relaxed);
+        setting = &g_user_target_fps;
+        cap_fps = g_user_target_fps.load(std::memory_order_relaxed);
         const double vrr_fps = UnifiedPacer_VrrCapFps(g_ceiling_hz.load(std::memory_order_relaxed));
         if (cap_fps <= 0 && mode == PacingTimingMode::Vrr) cap_fps = static_cast<int>(vrr_fps);
         if (cap_fps > 0) terms.cap_us = n * 1'000'000.0 / static_cast<double>(cap_fps);
         if (mode == PacingTimingMode::Vrr && vrr_fps > 0.0) terms.vrr_us = n * 1'000'000.0 / vrr_fps;
+    }
+    if (PacingIsLowCap(cap_fps)) {
+        *low_cap = Config_CaptureLowCapWait(setting, cap_fps, terms.cap_us);
+        terms.low_cap_fps = cap_fps;
+        terms.low_cap_generation = low_cap->generation;
     }
     // The game's own limit stays in every regime (Idle included): I = max(I_idle, I_game, ...).
     const uint32_t game_us = g_game_requested_interval.load(std::memory_order_relaxed);
@@ -1526,12 +1547,20 @@ static SourceStageFrame RunPlanned(
         request.driver_sleep_end_qpc = s_driver_sleep_end_qpc;
     }
 
+    s_clock.low_cap = {};
     if (unified) {
         request.unified.active = true;
-        request.unified.terms = BuildUnifiedTerms(pipeline.mode, s_up_idle_interval_us);
+        request.unified.terms = BuildUnifiedTerms(pipeline.mode, &s_clock.low_cap);
         const int raw_divisor = g_resolved_fg_divisor.load(std::memory_order_relaxed);
         request.unified.raw_fg_divisor = raw_divisor > 0 ? raw_divisor : 1;
         request.unified.mailbox = &s_up_mailbox;
+        const auto* low_setting = s_clock.low_cap.setting;
+        if (low_setting != s_up_published_low_setting) {
+            s_up_published_low_setting = low_setting;
+            s_up_low_cap_setting.store(low_setting, std::memory_order_release);
+        }
+    } else if (PacingIsLowCap(input.target_fps)) {
+        s_clock.low_cap = Config_CaptureLowCapWait(input.cap_setting, input.target_fps, input.base_interval_us);
     }
     g_effective_interval_us.store(input.interval_us, std::memory_order_relaxed);
     const SourceStageFrame frame = s_source_stage.RunPlannedFrame(request, &s_clock);
@@ -1727,6 +1756,13 @@ SchedulerUnifiedReserve Scheduler_UnifiedReserve(int64_t arrival_qpc, SchedulerU
         if (PacingTelemetry_Active()) s_up_owner_busy.Record(arrival_qpc);
         *out = SchedulerUnifiedReservation{};
         out->target_qpc = s_up_start_estimate.load(std::memory_order_acquire);
+        if (out->target_qpc > arrival_qpc) {
+            if (const auto* setting = s_up_low_cap_setting.load(std::memory_order_acquire)) {
+                const int fps = setting->load(std::memory_order_relaxed);
+                if (PacingIsLowCap(fps))
+                    out->low_cap = Config_CaptureLowCapWait(setting, fps, 0.0);
+            }
+        }
         return SchedulerUnifiedReserve::Busy;
     }
     // The reservation's I_gpu comes from the records drained now, including those the probe
@@ -1735,9 +1771,11 @@ SchedulerUnifiedReserve Scheduler_UnifiedReserve(int64_t arrival_qpc, SchedulerU
     if (!s_source_stage.UnifiedEnabled() || !s_stage_initialized) return SchedulerUnifiedReserve::Inactive;
     const PacingPipelineSnapshot pipeline = PacingPipeline_Read();
     UnifiedStart start{};
+    PacingLowCapWait low_cap{};
+    const UnifiedIntervalTerms terms = BuildUnifiedTerms(pipeline.mode, &low_cap);
     const UnifiedReserveStatus status = s_source_stage.Unified().Reserve(
         s_source_stage.Grid().NextIndex(), FrameTimeline_CurrentControllerGeneration(), arrival_qpc,
-        BuildUnifiedTerms(pipeline.mode, s_up_idle_interval_us), &start);
+        terms, &start);
     if (status == UnifiedReserveStatus::Duplicate) {
         if (PacingTelemetry_Active()) s_up_duplicate_sleep.Record(arrival_qpc);
         return SchedulerUnifiedReserve::Duplicate;
@@ -1754,6 +1792,7 @@ SchedulerUnifiedReserve Scheduler_UnifiedReserve(int64_t arrival_qpc, SchedulerU
     out->target_qpc = UnifiedPacer_TargetTicks(start.target);
     out->interval_ticks = start.interval_ticks;
     out->flags = start.flags;
+    out->low_cap = low_cap;
     return SchedulerUnifiedReserve::Reserved;
 }
 
@@ -2033,10 +2072,12 @@ void OnMarker(
         // background cap still means 20 FPS here, not uncapped OLED Care.
         input.regime = SchedulerCadenceRegime::OledCare;
         input.target_fps = background_fps;
+        input.cap_setting = background_fps > 0 ? &g_background_fps : nullptr;
         idle_interval_us = 1000000.0 / static_cast<double>(background_fps > 0 ? background_fps : 20);
     } else if (s_background_mode) {
         input.regime = SchedulerCadenceRegime::Background;
         input.target_fps = background_fps;
+        input.cap_setting = &g_background_fps;
         input.extra_flags = PACING_SOURCE_BACKGROUND;
         if (background_fps > 0) idle_interval_us = 1000000.0 / static_cast<double>(background_fps);
         else runtime.uncapped = true; // disabled background cap: passthrough
@@ -2046,6 +2087,7 @@ void OnMarker(
         fg_off_active = true;
         input.regime = SchedulerCadenceRegime::FgOffCap;
         input.target_fps = fg_off_cap;
+        input.cap_setting = &g_fg_off_fps;
         input.fg_divisor = 1.0;
         idle_interval_us = 1000000.0 / static_cast<double>(fg_off_cap);
     }
@@ -2056,6 +2098,8 @@ void OnMarker(
     if (config.unified) {
         const bool unified_idle = idle_interval_us > 0.0;
         s_up_idle_interval_us = idle_interval_us;
+        s_up_idle_fps = oled_care_active && background_fps <= 0 ? 20 : input.target_fps;
+        s_up_idle_setting = input.cap_setting;
         if (unified_idle != s_up_idle_regime) ResetUnifiedLaw();
         s_up_idle_regime = unified_idle;
     }
@@ -2096,8 +2140,9 @@ void OnMarker(
         input.target_fps = target_fps;
         input.fg_divisor = ComputeFGDivisor(); // one call per frame: it advances a ramp
         input.extra_flags = PACING_SOURCE_FIXED_REFRESH;
-        const double interval_us = ComputeFixedInterval(input.fg_divisor);
-        if (!std::isfinite(interval_us) || interval_us <= 0.0 || interval_us > 500'000.0) {
+        const double interval_us = ComputeFixedInterval(target_fps, input.fg_divisor);
+        if (!std::isfinite(interval_us) || interval_us <= 0.0 ||
+            interval_us > PacingWaitLimitUs(target_fps, interval_us)) {
             runtime.uncapped = true;
             SchedulerCadenceContext context = GetCadenceContext(
                 Scheduler_MakePlanKey(frameID, trigger), trigger, marker,
@@ -2115,7 +2160,7 @@ void OnMarker(
         // I_0 → grid (the whole-refresh snap is the grid's).
         input.fixed = g_vblank_phase.Reference();
         input.base_interval_us = interval_us;
-        input.period_identity_us = ComputeFixedInterval(static_cast<double>(fg_divisor_raw));
+        input.period_identity_us = ComputeFixedInterval(target_fps, static_cast<double>(fg_divisor_raw));
         // Poll once on fixed-refresh non-FG (when FG is loaded, pre-poll already ran before routing).
         reflex_poll.PollOnce([&] { PollReflexLatencyReport(interval_us); });
         // This frame's Reflex reports, before its plan.

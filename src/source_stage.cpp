@@ -475,7 +475,7 @@ SourceStageFrame SourceStage::RunUnifiedFrame(
     if (resolution.kind != UnifiedResolutionKind::Consumed) {
         // The marker waits to T(n), clamped at max_wait_intervals × I like the existing
         // wait; the release is the actual QPC afterwards. The wait runs in bounded chunks
-        // (the production waiter rejects waits over 500 ms, and the law accepts any I).
+        // so shutdown and other wait failures can interrupt a long interval.
         const int64_t wait_now = clock->Now();
         const int64_t target_qpc = resolution.marker_wait_target_qpc; // T(n) in whole ticks, 0 = none
         const int64_t max_wait_ticks = static_cast<int64_t>(std::llround(

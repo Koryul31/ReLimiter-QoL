@@ -74,7 +74,7 @@ PreSleepWaitEnd PreSleepWaitUntilOr(int64_t target_qpc, void* wake) {
     LARGE_INTEGER now;
     QueryPerformanceCounter(&now);
     const double remaining_us = qpc_to_us(target_qpc - now.QuadPart);
-    if (!std::isfinite(remaining_us) || remaining_us <= 0.0 || remaining_us > 500'000.0)
+    if (!std::isfinite(remaining_us) || remaining_us <= 0.0 || remaining_us > kMaximumPacingWaitUs)
         return PreSleepWaitEnd::Failed;
 
     // The timer ends PRE_SLEEP_SPIN_LEAD_US before the target (no timer when less is left)
@@ -119,7 +119,7 @@ void CloseSleepTimer() {
         CloseHandle(timer);
 }
 
-void CoarseSleep(int64_t wake_qpc) {
+static void CoarseSleepImpl(int64_t wake_qpc, const PacingLowCapWait* low_cap) {
     if (!g_timer || RuntimeLifecycle_IsStopping()) return;
 
     LARGE_INTEGER now;
@@ -129,13 +129,13 @@ void CoarseSleep(int64_t wake_qpc) {
     if (freq <= 0 || wake_qpc <= now.QuadPart) return;
     const int64_t delta_qpc = wake_qpc - now.QuadPart;
 
-    constexpr long double kMaximumCoarseSleep100ns = 5'000'000.0L; // 500 ms
+    const long double max_wait_100ns = (low_cap ? low_cap->limit_us : kMaximumPacingWaitUs) * 10.0L;
     long double remaining_100ns =
         static_cast<long double>(delta_qpc) * 10'000'000.0L /
         static_cast<long double>(freq);
     if (!std::isfinite(static_cast<double>(remaining_100ns)) ||
         remaining_100ns <= 0.0L ||
-        remaining_100ns > kMaximumCoarseSleep100ns) {
+        remaining_100ns > max_wait_100ns) {
         return;
     }
 
@@ -146,12 +146,24 @@ void CoarseSleep(int64_t wake_qpc) {
     const HANDLE stop_event = RuntimeLifecycle_GetStopEvent();
     const DWORD timeout_ms = static_cast<DWORD>(
         remaining_100ns / 10'000.0L) + 100;
+    const HANDLE waits[] = { g_timer, stop_event };
     DWORD wait_result = WAIT_FAILED;
-    if (stop_event) {
-        const HANDLE waits[] = { g_timer, stop_event };
+    if (low_cap) {
+        // Keep one armed timer. A low cap can change while the thread is asleep.
+        DWORD timeout_left = timeout_ms;
+        do {
+            const DWORD chunk_ms = (std::min)(timeout_left, kLowCapWaitCheckMs);
+            wait_result = WaitForMultipleObjects(stop_event ? 2 : 1, waits, FALSE, chunk_ms);
+            timeout_left -= chunk_ms;
+        } while (wait_result == WAIT_TIMEOUT && timeout_left != 0 &&
+                 low_cap->Current() && !RuntimeLifecycle_IsStopping());
+        if (!low_cap->Current()) {
+            CancelWaitableTimer(g_timer);
+            return;
+        }
+    } else if (stop_event) {
         wait_result = WaitForMultipleObjects(2, waits, FALSE, timeout_ms);
-    }
-    else {
+    } else {
         wait_result = WaitForSingleObject(g_timer, timeout_ms);
     }
     if (wait_result != WAIT_OBJECT_0) return;
@@ -161,11 +173,15 @@ void CoarseSleep(int64_t wake_qpc) {
     g_adaptive_wake_guard.RecordWake(wake_qpc, actual.QuadPart);
 }
 
+void CoarseSleep(int64_t wake_qpc) {
+    CoarseSleepImpl(wake_qpc, nullptr);
+}
+
 void DoOwnSleep(int64_t target_qpc) {
     (void)TryOwnSleep(target_qpc);
 }
 
-bool TryOwnSleep(int64_t target_qpc) {
+bool TryOwnSleep(int64_t target_qpc, const PacingLowCapWait* low_cap) {
     // A no-wait call must never expose the previous call's final landing error.
     g_adaptive_wake_guard.last_final_error_us = 0.0;
     if (RuntimeLifecycle_IsStopping()) return false;
@@ -182,23 +198,26 @@ bool TryOwnSleep(int64_t target_qpc) {
     if (target_qpc <= now.QuadPart) return false;
     const int64_t remaining_qpc = target_qpc - now.QuadPart;
     const double remaining_us = qpc_to_us(remaining_qpc);
-    // Normal policy horizons are below 300 ms even at the supported 30 FPS/6x
-    // extreme. Fail open instead of turning a corrupt deadline into a watchdog
-    // length render-thread stall.
-    if (!std::isfinite(remaining_us) ||
-        remaining_us <= 0.0 || remaining_us > 500'000.0) return false;
+    if (!std::isfinite(remaining_us) || remaining_us <= 0.0) return false;
+    if (remaining_us > kMaximumPacingWaitUs &&
+        (!low_cap || remaining_qpc > us_to_qpc(low_cap->limit_us))) return false;
+    if (low_cap && !low_cap->Current()) return false;
 
     // ── Phase 1: Coarse sleep ──
     int64_t coarse_start = 0, coarse_end = 0;
     if (remaining_us > wake_guard + 500.0) {
         QueryPerformanceCounter(&now);
         coarse_start = now.QuadPart;
-        CoarseSleep(target_qpc - us_to_qpc(wake_guard));
+        CoarseSleepImpl(target_qpc - us_to_qpc(wake_guard),
+            remaining_us > kMaximumPacingWaitUs ? low_cap : nullptr);
         LARGE_INTEGER tmp;
         QueryPerformanceCounter(&tmp);
         coarse_end = tmp.QuadPart;
+        // A failed long timer must not turn the remainder into a busy wait.
+        if (remaining_us > kMaximumPacingWaitUs &&
+            target_qpc - coarse_end > us_to_qpc(wake_guard + 500.0)) return false;
     }
-    if (RuntimeLifecycle_IsStopping()) return false;
+    if (RuntimeLifecycle_IsStopping() || (low_cap && !low_cap->Current())) return false;
 
     // ── Phase 2: HW spin ──
     uint64_t tsc_before = 0, tsc_target = 0, tsc_after = 0;
@@ -220,7 +239,7 @@ bool TryOwnSleep(int64_t target_qpc) {
 
     // HWSpin can return early on shutdown. An interrupted wait has no final
     // landing accuracy and must not publish a large negative deadline error.
-    if (RuntimeLifecycle_IsStopping() || qpc_after.QuadPart < target_qpc)
+    if (RuntimeLifecycle_IsStopping() || qpc_after.QuadPart < target_qpc || (low_cap && !low_cap->Current()))
         return false;
 
     // ── Overshoot diagnosis ──

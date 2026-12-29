@@ -1302,14 +1302,16 @@ void TestLiveKeySetter() {
     char error[128] = {};
     CHECK(Config_SetLiveKey("target_fps", "60", error, sizeof(error)) && error[0] == '\0');
     CHECK(g_config.target_fps == 60 && g_user_target_fps.load() == 60);
-    CHECK(Config_SetLiveKey("target_fps", "10", error, sizeof(error)));
-    CHECK(g_config.target_fps == 30 && g_user_target_fps.load() == 30);
+    CHECK(Config_SetLiveKey("target_fps", "1", error, sizeof(error)));
+    CHECK(g_config.target_fps == 1 && g_user_target_fps.load() == 1);
     CHECK(Config_SetLiveKey("background_fps", "45", error, sizeof(error)));
     CHECK(g_config.background_fps == 45 && g_background_fps.load() == 45);
-    CHECK(Config_SetLiveKey("background_fps", "5", error, sizeof(error)));
-    CHECK(g_config.background_fps == 20 && g_background_fps.load() == 20);
+    CHECK(Config_SetLiveKey("background_fps", "1", error, sizeof(error)));
+    CHECK(g_config.background_fps == 1 && g_background_fps.load() == 1);
     CHECK(Config_SetLiveKey("fg_off_fps", "48", error, sizeof(error)));
     CHECK(g_config.fg_off_fps == 48 && g_fg_off_fps.load() == 48);
+    CHECK(Config_SetLiveKey("fg_off_fps", "1", error, sizeof(error)));
+    CHECK(g_config.fg_off_fps == 1 && g_fg_off_fps.load() == 1);
     CHECK(Config_SetLiveKey("pacing_preference", "SMOOTH", error, sizeof(error)));
     CHECK(Config_SetLiveKey("unified_queue_rank", "3", error, sizeof(error)));
     CHECK(Config_SetLiveKey("unified_queue_law", "off", error, sizeof(error)));
@@ -1319,8 +1321,8 @@ void TestLiveKeySetter() {
 
     CHECK(!Config_SetLiveKey("pacing_preference", "sideways", error, sizeof(error)) && error[0] != '\0');
     CHECK(g_config.pacing_preference == PacingPreference::Smooth);
-    CHECK(!Config_SetLiveKey("target_fps", "60fps", error, sizeof(error)) && g_config.target_fps == 30);
-    CHECK(!Config_SetLiveKey("target_fps", "", error, sizeof(error)) && g_config.target_fps == 30);
+    CHECK(!Config_SetLiveKey("target_fps", "60fps", error, sizeof(error)) && g_config.target_fps == 1);
+    CHECK(!Config_SetLiveKey("target_fps", "", error, sizeof(error)) && g_config.target_fps == 1);
     CHECK(!Config_SetLiveKey("unified_queue_law", "maybe", error, sizeof(error)) && !g_config.unified_queue_law);
     CHECK(!Config_SetLiveKey("flip_metering_off", "true", error, sizeof(error)) && !g_config.flip_metering_off);
     CHECK(!Config_SetLiveKey("control_file", "true", error, sizeof(error)) && !g_config.control_file);

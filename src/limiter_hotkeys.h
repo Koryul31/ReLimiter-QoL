@@ -16,7 +16,7 @@ enum class Action : int {
 inline constexpr int kActionCount = static_cast<int>(Action::Count);
 inline constexpr int kMaxPresets = 32;
 inline constexpr int kBindingCount = kActionCount + kMaxPresets;
-inline constexpr int kMinFps = 30;
+inline constexpr int kMinFps = 1;
 inline constexpr int kMaxFps = 1000;
 inline constexpr int kDefaultFps = 60;
 inline constexpr int kMinStep = 1;
@@ -33,12 +33,10 @@ struct Preset {
     bool cycle = true;
 };
 
-inline constexpr int kDefaultPresetCount = 14;
+inline constexpr int kDefaultPresetCount = 8;
 inline constexpr std::array<Preset, kMaxPresets> kDefaultPresets = {{
-    {"30 FPS", 30}, {"40 FPS", 40}, {"45 FPS", 45}, {"60 FPS", 60},
-    {"75 FPS", 75}, {"80 FPS", 80}, {"90 FPS", 90}, {"100 FPS", 100},
-    {"120 FPS", 120}, {"144 FPS", 144}, {"165 FPS", 165}, {"180 FPS", 180},
-    {"200 FPS", 200}, {"240 FPS", 240},
+    {"15 FPS", 15}, {"30 FPS", 30}, {"40 FPS", 40}, {"60 FPS", 60},
+    {"80 FPS", 80}, {"100 FPS", 100}, {"120 FPS", 120}, {"240 FPS", 240},
 }};
 
 struct Settings {

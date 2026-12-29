@@ -112,6 +112,7 @@ UnifiedLimitResult UnifiedHardLimit(const UnifiedLimitInput& input, UnifiedLimit
             result.flags |= kUpLimitTimeout;
             break;
         }
+        if (input.low_cap && !input.low_cap->Current()) break;
         env->WaitForChange(observed, deadline);
         result.flags |= kUpLimitWaited;
         observed = env->ReadyIndex();
@@ -1305,7 +1306,11 @@ bool UnifiedPacer::BuildStart(uint64_t grid_index, uint32_t controller_generatio
 
     uint32_t flags = 0;
     // Gap and generation rule: the law restarts at this frame.
-    const double gap_ticks = TicksFromUs(kUnifiedGapResetUs, frequency_);
+    // A deliberately slow cap can put successive arrivals more than 250 ms apart.
+    const double gap_us = terms.low_cap_fps > 0
+        ? std::max(kUnifiedGapResetUs, terms.idle ? terms.idle_us : terms.cap_us)
+        : kUnifiedGapResetUs;
+    const double gap_ticks = TicksFromUs(gap_us, frequency_);
     if (generation_ != controller_generation ||
         (has_origin_ && static_cast<double>(arrival_qpc - last_release_qpc_) > gap_ticks)) {
         Reset(grid_index, controller_generation, frequency_);
@@ -1326,6 +1331,8 @@ bool UnifiedPacer::BuildStart(uint64_t grid_index, uint32_t controller_generatio
     out.valid = true;
     out.grid_index = grid_index;
     out.controller_generation = controller_generation;
+    out.low_cap_fps = terms.low_cap_fps;
+    out.low_cap_generation = terms.low_cap_generation;
     out.lifecycle_base = lifecycle_base_;
     out.arrival_qpc = arrival_qpc;
     out.interval_us = interval_us;
@@ -1408,7 +1415,9 @@ UnifiedResolution UnifiedPacer::Resolve(uint64_t grid_index, uint32_t controller
         const bool matches = reservation.grid_index == grid_index &&
             reservation.controller_generation == controller_generation &&
             reservation.lifecycle_base == lifecycle_base_ &&
-            generation_ == controller_generation;
+            generation_ == controller_generation &&
+            reservation.low_cap_fps == terms.low_cap_fps &&
+            reservation.low_cap_generation == terms.low_cap_generation;
         if (matches) {
             const bool published = mailbox_word != 0 &&
                 UnifiedMailbox_Token(mailbox_word) == reservation.token;

@@ -1681,8 +1681,8 @@ static int64_t UnifiedWaitChunkTarget(UnifiedSleepEnv& env, int64_t now, int64_t
 
 // One wait toward a start target, in bounded chunks. It returns before the target only when a chunk
 // ended early (cancelled, failed or stopping).
-static void UnifiedWaitToTarget(UnifiedSleepEnv& env, int64_t target) noexcept {
-    for (int64_t now = env.Now(); now < target; now = env.Now()) {
+static void UnifiedWaitToTarget(UnifiedSleepEnv& env, int64_t target, const PacingLowCapWait& low_cap) noexcept {
+    for (int64_t now = env.Now(); now < target && low_cap.Current(); now = env.Now()) {
         const int64_t chunk_target = UnifiedWaitChunkTarget(env, now, target);
         env.StartWait(chunk_target);
         if (env.Now() < chunk_target) break; // cancelled, failed or stopping: R < T
@@ -1691,8 +1691,8 @@ static void UnifiedWaitToTarget(UnifiedSleepEnv& env, int64_t target) noexcept {
 
 // The scheduler owner's release, awaited until a deadline in the same chunks. True: released before
 // the deadline. False: the deadline was reached, or a chunk ended on its own.
-static bool UnifiedAwaitOwner(UnifiedSleepEnv& env, int64_t deadline) noexcept {
-    for (int64_t now = env.Now(); now < deadline; now = env.Now()) {
+static bool UnifiedAwaitOwner(UnifiedSleepEnv& env, int64_t deadline, const PacingLowCapWait& low_cap) noexcept {
+    for (int64_t now = env.Now(); now < deadline && low_cap.Current(); now = env.Now()) {
         const int64_t chunk_target = UnifiedWaitChunkTarget(env, now, deadline);
         if (env.OwnerWait(chunk_target)) return true;
         if (env.Now() < chunk_target) break;
@@ -1711,19 +1711,19 @@ static UnifiedSleepWaitResult UnifiedSleepWait(
     UnifiedSleepWaitResult result;
     const int64_t target = reservation.target_qpc;
     const bool wait_needed = held || target > env.Now();
-    UnifiedWaitToTarget(env, target);
+    UnifiedWaitToTarget(env, target, reservation.low_cap);
     result.limit.outstanding = -1;
     result.limit.ready_age_ticks = -1;
-    if (env.Now() >= target) {
+    if (env.Now() >= target && reservation.low_cap.Current()) {
         const UnifiedLimitInput input{ reservation.grid_index, reservation.lifecycle_base, target,
-            reservation.interval_ticks };
+            reservation.interval_ticks, reservation.low_cap.setting ? &reservation.low_cap : nullptr };
         result.limit = UnifiedHardLimit(input, &env);
     }
     result.release_qpc = env.Now();
     if (result.limit.outstanding >= 0)
         result.limit.outstanding = static_cast<int32_t>(UnifiedPacer_Outstanding(
             reservation.grid_index, env.ReadyIndex(), reservation.lifecycle_base));
-    result.outcome = result.release_qpc < target ? UnifiedSleepOutcome::Failed
+    result.outcome = result.release_qpc < target || !reservation.low_cap.Current() ? UnifiedSleepOutcome::Failed
         : wait_needed ? UnifiedSleepOutcome::Completed : UnifiedSleepOutcome::Late;
     return result;
 }
@@ -1744,7 +1744,7 @@ static void UnifiedSleepStart(UnifiedSleepEnv& env, int64_t arrival_qpc) noexcep
     SchedulerUnifiedReserve status = Scheduler_UnifiedReserve(arrival_qpc, &reservation);
     bool waited = false;
     while (status == SchedulerUnifiedReserve::Busy && reservation.target_qpc > env.Now()) {
-        const bool released = UnifiedAwaitOwner(env, reservation.target_qpc);
+        const bool released = UnifiedAwaitOwner(env, reservation.target_qpc, reservation.low_cap);
         waited = true;
         status = Scheduler_UnifiedReserve(arrival_qpc, &reservation);
         if (!released) break; // the estimate, or the wait ended on its own: that was the last reservation

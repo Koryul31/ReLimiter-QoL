@@ -1,11 +1,41 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
+
+inline constexpr double kMaximumPacingWaitUs = 500'000.0;
+inline constexpr unsigned long kLowCapWaitCheckMs = 250;
+
+constexpr bool PacingIsLowCap(int fps) noexcept { return fps > 0 && fps < 30; }
+
+constexpr double PacingWaitLimitUs(int fps, double nominal_interval_us) noexcept {
+    if (!PacingIsLowCap(fps) || !(nominal_interval_us > kMaximumPacingWaitUs))
+        return kMaximumPacingWaitUs;
+    // The supported maximum is one real frame at a 1 FPS output cap and FG x6.
+    constexpr double maximum_low_cap_wait_us = 6'000'000.0;
+    return nominal_interval_us < maximum_low_cap_wait_us ? nominal_interval_us : maximum_low_cap_wait_us;
+}
+
+// A snapshot of the setting driving a low-cap wait. The generation also
+// detects OFF/ON pairs that occur between two checks.
+struct PacingLowCapWait {
+    const std::atomic<int>* setting = nullptr;
+    const std::atomic<uint32_t>* suspension = nullptr;
+    int fps = 0;
+    uint32_t generation = 0;
+    double limit_us = kMaximumPacingWaitUs;
+
+    bool Current() const noexcept {
+        return !setting || ((generation & 1u) == 0 &&
+            suspension->load(std::memory_order_acquire) == generation &&
+            setting->load(std::memory_order_relaxed) == fps);
+    }
+};
 
 // Same owner requirement as DoOwnSleep. False means the target was expired,
 // invalid, or waiting did not complete (including shutdown); final error is zero.
 // The legacy void DoOwnSleep entry point remains available for cap callers.
-bool TryOwnSleep(int64_t target_qpc);
+bool TryOwnSleep(int64_t target_qpc, const PacingLowCapWait* low_cap = nullptr);
 
 // Pre-Sleep wait on the thread that calls the Reflex
 // Sleep, WITHOUT the scheduler owner: a dedicated high-resolution waitable

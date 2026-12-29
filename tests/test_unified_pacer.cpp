@@ -2059,6 +2059,67 @@ namespace
                 CHECK((start.flags & kUpMarkerStart) != 0);
             }
         }
+        // A 1 FPS cap is allowed to keep its origin across a slow frame.
+        {
+            auto terms = CapFps(1.0);
+            terms.low_cap_fps = 1;
+            Driver driver(terms);
+            driver.Frame();
+            const FrameResult last = driver.Frame();
+            const int64_t arrival = last.release + kFreq * 3 / 4;
+            UnifiedStart start{};
+            CHECK(driver.law.Reserve(driver.grid, 1, arrival, driver.terms, &start) == UnifiedReserveStatus::Reserved);
+            CHECK((start.flags & kUpReset) == 0 && !start.release_now);
+            CHECK(start.interval_us == 1'000'000.0);
+            CHECK(start.target.base == last.release + kFreq);
+        }
+        // Regression matrix for the original 250 ms reset and the effective low-cap extension.
+        for (int fps : {1, 5, 10, 29, 30, 55, 60, 120, 240}) {
+            for (int divisor = 1; divisor <= 6; ++divisor) {
+                auto terms = CapFps(fps);
+                terms.cap_us *= divisor;
+                terms.low_cap_fps = fps < 30 ? fps : 0;
+                Driver driver(terms);
+                const FrameResult last = driver.Frame();
+                const double expected_gap_us = fps < 30 ? std::max(250'000.0, terms.cap_us) : 250'000.0;
+                const int64_t gap = static_cast<int64_t>(expected_gap_us * kFreq / 1e6);
+                for (int64_t after : {0, 1}) {
+                    auto copy = driver.law;
+                    UnifiedStart start{};
+                    CHECK(copy.PlanStartAtMarker(driver.grid, 1, last.release + gap + after, terms, &start));
+                    CHECK(((start.flags & kUpReset) != 0) == (after != 0));
+                }
+            }
+        }
+        // Idle pacing uses its own effective cap even when the saved foreground cap is 60.
+        {
+            auto terms = CapFps(60);
+            terms.idle = true;
+            terms.idle_us = 1'000'000.0;
+            terms.low_cap_fps = 1;
+            Driver driver(terms);
+            const FrameResult last = driver.Frame();
+            UnifiedStart start{};
+            CHECK(driver.law.PlanStartAtMarker(driver.grid, 1, last.release + kFreq * 3 / 4, terms, &start));
+            CHECK((start.flags & kUpReset) == 0 && !start.release_now);
+        }
+        // Changing to 60 FPS or toggling OFF/ON retires even a completed low-cap reservation.
+        for (bool toggle : {false, true}) {
+            auto low = CapFps(1);
+            low.low_cap_fps = 1;
+            Driver driver(low);
+            const FrameResult last = driver.Frame();
+            const int64_t arrival = last.release + 100;
+            UnifiedStart reserved{};
+            CHECK(driver.law.Reserve(driver.grid, 1, arrival, low, &reserved) == UnifiedReserveStatus::Reserved);
+            auto current = toggle ? low : CapFps(60);
+            if (toggle) current.low_cap_generation = 2;
+            const auto word = UnifiedMailbox_Pack(reserved.token, UnifiedSleepOutcome::Completed, kFreq);
+            const UnifiedResolution result = driver.law.Resolve(driver.grid, 1, word, arrival + 10, current);
+            CHECK(result.kind == UnifiedResolutionKind::MarkerPath);
+            CHECK((result.start.flags & kUpSuperseded) != 0);
+            CHECK(result.start.low_cap_fps == current.low_cap_fps);
+        }
         // Headroom: a quarter of the frames noisy (z_used > 0.5 ms): never bindable, the cap binds exactly.
         {
             Driver driver(CapFps(120.0));
